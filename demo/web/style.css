@@ -1,0 +1,35 @@
+*{box-sizing:border-box}
+body{margin:0;background:#f4f6f9;color:#172943;font:15px system-ui,sans-serif}
+header,section{background:white;border:1px solid #dde4ed}
+nav,main{width:min(1050px,93%);margin:auto}
+nav,.heading,b{display:flex;align-items:center;justify-content:space-between;gap:12px}
+nav{height:68px}b{font-size:19px}i{background:#086458;color:white;font:30px/34px serif;width:34px;text-align:center;border-radius:10px}
+#status{padding:6px 12px;background:#e4f6ef;color:#006454;font-size:13px;border-radius:20px}
+#status:before{content:'●  ';font-size:10px}
+#status.off{color:#835016;background:#fff1d7}
+.heading{margin:38px 0 24px}h1{margin:0;font-size:32px;letter-spacing:-1px}
+p,label{color:#576a81;font-size:14px;margin:6px 0 0}
+button{font:600 14px system-ui;cursor:pointer;border:0;border-radius:7px;padding:10px 16px;background:#edf2f7;color:#42536a}
+#toggle,button[aria-pressed=true]{background:#07695e;color:white}
+button:hover{filter:brightness(.92)}
+section{border-radius:16px;padding:24px;margin-bottom:18px;box-shadow:0 3px 6px #15264704}
+.metrics,.controls{display:grid;grid-template-columns:repeat(3,1fr);gap:24px}
+strong{display:block;margin-top:4px;font-size:26px;font-variant-numeric:tabular-nums}
+canvas{width:100%;height:clamp(215px,35vh,400px);display:block;margin-top:20px}
+.controls label{display:block;font-weight:600;margin:0 0 14px}
+output{float:right;color:#07695e}
+input{width:100%;accent-color:#07695e;margin:10px 0}
+#shapes{display:flex;gap:5px}
+#note{font-size:13px;margin-bottom:32px}
+@media(max-width:880px){.controls{grid-template-columns:1fr}section{padding:16px}}
+@media(max-width:560px){.heading{align-items:start;flex-direction:column;margin:20px 0}h1{font-size:26px}strong{font-size:17px}label{font-size:12px}.metrics{gap:7px}button{padding:9px 12px}}
+
+.activity{margin-top:18px}
+.activity b{font-size:16px}
+.activity ol{padding:0;margin:10px 0 0;list-style:none}
+.activity li{padding:8px 0;border-top:1px solid #edf2f7;color:#42536a}
+.activity time{margin-right:16px;font-variant-numeric:tabular-nums;color:#576a81}
+
+.queue{display:flex;align-items:center;justify-content:space-between;gap:10px}
+#capture{background:#07695e;color:white}
+#capture:disabled{opacity:.55;cursor:wait}

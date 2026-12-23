@@ -1,0 +1,10 @@
+README.md
+pyproject.toml
+PyServer/PyServer.js
+PyServer/__init__.py
+PyServer/_messages.py
+PyServer.egg-info/PKG-INFO
+PyServer.egg-info/SOURCES.txt
+PyServer.egg-info/dependency_links.txt
+PyServer.egg-info/requires.txt
+PyServer.egg-info/top_level.txt

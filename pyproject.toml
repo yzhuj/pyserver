@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "PyServer"
+version = "0.4.0"
+description = "Local browser interfaces for Python applications with JSON commands and live events"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["aiohttp>=3.12,<4"]
+
+[tool.setuptools]
+packages = ["PyServer"]
+
+[tool.setuptools.package-data]
+PyServer = ["PyServer.js"]
