@@ -2,7 +2,8 @@
 import asyncio
 import json
 import threading
-from collections import deque
+from collections import OrderedDict, deque
+from itertools import islice
 
 
 def _encode(kind, topic, value):
@@ -16,11 +17,15 @@ def _encode(kind, topic, value):
 
 
 class Messages:
-    def __init__(self, history_size):
+    def __init__(self, history_size, history_bytes=None):
         if type(history_size) is not int or history_size < 1:
             raise ValueError("history_size must be a positive integer")
+        if history_bytes is not None and (type(history_bytes) is not int or history_bytes < 1):
+            raise ValueError("history_bytes must be a positive integer or None")
+        self.byte_limit = history_bytes
+        self.stored_bytes = 0
         self.lock = threading.Lock()
-        self.latest = {}
+        self.latest = OrderedDict()
         self.history = deque(maxlen=history_size)
         self.version = 0
         self.event_count = 0
@@ -28,16 +33,30 @@ class Messages:
 
     def write(self, kind, topic, value):
         payload = _encode(kind, topic, value)
+        # JSON frames use ASCII escapes, so len is the wire size for both frame types.
+        if kind == "emit" and self.byte_limit and len(payload) > self.byte_limit:
+            raise ValueError("Encoded event exceeds history_bytes")
         with self.lock:
             self.version += 1
             item = (self.version, payload)
             if kind == "publish":
                 self.latest[topic] = item
+                self.latest.move_to_end(topic)
             else:
+                if self.byte_limit:
+                    while (len(self.history) == self.history.maxlen or
+                           self.stored_bytes + len(payload) > self.byte_limit):
+                        self.stored_bytes -= len(self.history.popleft()[1])
+                    self.stored_bytes += len(payload)
                 self.history.append(item)
                 self.event_count += 1
             for listener in self.listeners:
                 listener.notify()
+
+    def forget(self, topic):
+        """Exclude a retired dashboard entry from future snapshots."""
+        with self.lock:
+            self.latest.pop(topic, None)
 
     def subscribe(self):
         with self.lock:
@@ -54,7 +73,7 @@ class Subscription:
         self.ready = asyncio.Event()
         self.pending = False
         # Capture the state before the handshake. Earlier events are never replayed.
-        self.initial = sorted(messages.latest.values())
+        self.initial = list(messages.latest.values())
         self.version = messages.version
         self.event_count = messages.event_count
 
@@ -76,9 +95,15 @@ class Subscription:
             self.pending = False
             count = m.event_count - self.event_count
             lost = max(0, count - len(m.history))
-            items = [item for item in m.latest.values() if item[0] > self.version]
+            # Both tails are newest first. Never scan the already-read history.
+            items = []
+            for item in reversed(m.latest.values()):
+                if item[0] <= self.version:
+                    break
+                items.append(item)
             if count:
-                items.extend(item for item in m.history if item[0] > self.version)
+                items.extend(islice(reversed(m.history), count - lost))
             self.version = m.version
             self.event_count = m.event_count
-        return lost, sorted(items)
+        items.sort()
+        return lost, items

@@ -1,8 +1,10 @@
 """Local browser applications with HTTP actions and WebSocket updates."""
 import asyncio
+import errno
 import inspect
 import json
 import logging
+import os
 import socket
 import threading
 from collections import defaultdict
@@ -21,10 +23,10 @@ def _authority(ip, port):
 
 
 class App:
-    def __init__(self, directory, *, history_size=1000):
+    def __init__(self, directory, *, history_size=1000, history_bytes=None):
         self.root = Path(directory).resolve(strict=True)
         self.actions = {}
-        self._messages = Messages(history_size)
+        self._messages = Messages(history_size, history_bytes)
 
     def api(self, function=None, *, queue=None, concurrent=False):
         """Serialize HTTP calls by queue name, or opt out with concurrent=True."""
@@ -38,7 +40,11 @@ class App:
         name = None if concurrent else (queue or "default")
 
         def register(action):
-            self.actions[action.__name__] = (action, name)
+            if action.__name__ in self.actions:
+                raise ValueError(f"Duplicate API action: {action.__name__}")
+            self.actions[action.__name__] = (
+                action, name, inspect.signature(action), inspect.iscoroutinefunction(action)
+            )
             return action
 
         return register if function is None else register(function)
@@ -51,11 +57,23 @@ class App:
         """Send an ordered event to current clients, subject to the history limit."""
         self._messages.write("emit", topic, value)
 
+    def _configure(self, site):
+        """Register manager routes before the static file fallback."""
+
     def server(self, port=8000, *, ip="127.0.0.1"):
+        if "PYSERVER_MANAGER_PORT" in os.environ:
+            # A restart requests the previous port. Initial launches request port zero.
+            ip, port = "127.0.0.1", int(os.environ.get("PYSERVER_APP_PORT", "0"))
         if type(port) is not int or not 0 <= port <= 65535:
             raise ValueError("Port must be an integer from 0 to 65535")
         address = ip_address("127.0.0.1" if ip == "localhost" else ip)
-        return _AppServer(address, port, self)
+        try:
+            return _AppServer(address, port, self)
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE or not port or "PYSERVER_MANAGER_PORT" not in os.environ:
+                raise
+            # A different process claimed the old port during restart.
+            return _AppServer(address, 0, self)
 
     def run(self, port=8000, *, ip="127.0.0.1"):
         with self.server(port, ip=ip) as server:
@@ -79,6 +97,13 @@ async def _local_origin(request, handler):
     if ip in ("127.0.0.1", "::1"):
         hosts.add(_authority("localhost", port))
     host = request.headers.get("Host")
+    manager = os.environ.get("PYSERVER_MANAGER_PORT")
+    if (manager and host in hosts and request.method == "GET" and request.path == "/"
+            and request.headers.get("Sec-Fetch-Mode") == "navigate"
+            and request.headers.get("Sec-Fetch-Dest") == "document"
+            and request.headers.get("Referer") in
+            {f"http://{_authority(h, int(manager))}/" for h in ("localhost", "127.0.0.1")}):
+        return await handler(request)
     if (host not in hosts or request.headers.get("Origin", "http://" + host) != "http://" + host
             or request.headers.get("Sec-Fetch-Site") not in (None, "none", "same-origin")):
         return web.json_response({"error": "Use the printed local URL"}, status=403)
@@ -104,6 +129,7 @@ class _AppServer:
         self.server_port = self.server_address[1]
         self.clients = set()
         # asyncio.Lock wakes waiters in FIFO order, without a worker per queue.
+        self._control = None
         self._queues = defaultdict(asyncio.Lock)
         self._started = threading.Event()
         self._done = threading.Event()
@@ -117,20 +143,23 @@ class _AppServer:
     def server_close(self):
         self.socket.close()
 
-    def serve_forever(self, poll_interval=0.5):
-        # poll_interval is accepted for compatibility. The event loop wakes on demand.
+    def serve_forever(self):
         try:
             asyncio.run(self._serve())
         finally:
             self._done.set()
 
+    def request_stop(self):
+        """Signal a running server without blocking its event loop."""
+        if self._started.is_set() and not self._done.is_set():
+            with suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(self._stop.set)
+
     def shutdown(self):
         """Stop the server from a different thread."""
         self._started.wait()
-        if not self._done.is_set():
-            with suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(self._stop.set)
-            self._done.wait()
+        self.request_stop()
+        self._done.wait()
 
     async def _serve(self):
         self._loop = asyncio.get_running_loop()
@@ -141,14 +170,40 @@ class _AppServer:
         site.on_shutdown.append(self._close_clients)
         site.router.add_post("/api/{name}", self._command)
         site.router.add_get("/ws", self._websocket)
+        self.app._configure(site)
         site.router.add_get("/{path:.*}", self._file)
         runner = web.AppRunner(site, shutdown_timeout=3)
         await runner.setup()
         try:
             await web.SockSite(runner, self.socket).start()
-            await self._stop.wait()
+            if "PYSERVER_MANAGER_PORT" in os.environ:
+                await self._monitor_manager()
+            else:
+                await self._stop.wait()
         finally:
             await runner.cleanup()
+
+    async def _monitor_manager(self):
+        """The manager closes its end on stop or exit. Never parse application logs."""
+        port = int(os.environ.pop("PYSERVER_CONTROL_PORT"))
+        token = os.environ.pop("PYSERVER_CONTROL_TOKEN")
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        self._control = writer
+        writer.write((token + "\n").encode())
+        self._report()
+        tasks = [asyncio.create_task(reader.read(1)), asyncio.create_task(self._stop.wait())]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            self._control = None
+            writer.close()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _report(self):
+        if self._control:
+            self._control.write(f"{self.server_port} {len(self.clients)}\n".encode())
 
     async def _close_clients(self, site):
         await asyncio.gather(*(ws.close(code=1001) for ws in tuple(self.clients)))
@@ -171,12 +226,12 @@ class _AppServer:
         registration = self.app.actions.get(request.match_info["name"])
         if registration is None:
             return web.json_response({"error": "Unknown action"}, status=404)
-        action, queue = registration
+        action, queue, signature, is_async = registration
         if request.content_type != "application/json":
             return web.json_response({"error": "Expected JSON"}, status=415)
         try:
             args = json.loads(await request.read())
-            inspect.signature(action).bind(**args)
+            signature.bind(**args)
         except web.HTTPRequestEntityTooLarge:
             return web.json_response({"error": "Expected at most 1 MiB"}, status=413)
         except (TypeError, ValueError, RecursionError):
@@ -184,7 +239,7 @@ class _AppServer:
         gate = self._queues[queue] if queue is not None else nullcontext()
         try:
             async with gate:
-                if inspect.iscoroutinefunction(action):
+                if is_async:
                     result = await action(**args)
                 else:
                     # Cancelling an HTTP task cannot stop a running Python thread.
@@ -209,6 +264,7 @@ class _AppServer:
         try:
             await ws.prepare(request)
             self.clients.add(ws)
+            self._report()
             sender = asyncio.create_task(self._send(ws, sub))
             try:
                 async for message in ws:
@@ -221,6 +277,7 @@ class _AppServer:
         finally:
             sub.close()
             self.clients.discard(ws)
+            self._report()
         return ws
 
     async def _send(self, ws, sub):

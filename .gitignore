@@ -1,0 +1,9 @@
+/build/
+/pyserver.ini
+__pycache__/
+/.venv/
+/dist/
+*.egg-info/
+*.py[cod]
+.pytest_cache/
+.DS_Store

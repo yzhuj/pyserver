@@ -5,7 +5,7 @@ import test from 'node:test';
 
 const source = await readFile(new URL('../PyServer.js', import.meta.url), 'utf8');
 
-test('topic dispatch, caching, reconnection and independent legacy sockets', async () => {
+test('topic dispatch, caching, reconnection and error handling', async () => {
   const sockets = [];
   globalThis.location = new URL('http://127.0.0.1:8000/');
   globalThis.WebSocket = class {
@@ -46,6 +46,17 @@ test('topic dispatch, caching, reconnection and independent legacy sockets', asy
   assert.deepEqual(events, ['new']);
   assert.deepEqual(missed, [3]);
 
+  const binary = [];
+  client.on('data', v => binary.push([...new Uint8Array(v)]));
+  const header = new TextEncoder().encode(JSON.stringify({kind:'emit',topic:'data'}));
+  const frame = new Uint8Array(4 + header.length + 2);
+  new DataView(frame.buffer).setUint32(0, header.length);
+  frame.set(header, 4);
+  frame.set([10, 20], 4 + header.length);
+  socket.onmessage({data:frame.buffer});
+  socket.onmessage({data:frame.buffer});
+  assert.deepEqual(binary, [[10,20],[10,20]]);
+
   socket.close();
   const late = [];
   client.on('count', v => late.push(v));
@@ -61,10 +72,9 @@ test('topic dispatch, caching, reconnection and independent legacy sockets', asy
   sockets[2].onopen();
   sockets[2].sendToBrowser({kind: 'publish', topic: 'count', value: 4});
   assert.deepEqual(late, [3, 4]);
-  const received = [];
-  const stop = client.connect((...args) => received.push(args));
-  sockets[3].sendToBrowser({kind: 'emit', topic: 'log', value: 'legacy'});
-  assert.deepEqual(received, [['log', 'legacy', 'emit']]);
-  stop();
   client.disconnect();
+  globalThis.fetch = async () => ({status:502, json:async () => {throw new SyntaxError();}});
+  await assert.rejects(client.call('test'), /incomplete response.*502/);
+  globalThis.fetch = async () => { throw new TypeError(); };
+  await assert.rejects(client.call('test'), /Cannot reach/);
 });

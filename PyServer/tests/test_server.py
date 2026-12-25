@@ -11,9 +11,9 @@ from PyServer import App
 
 class ServerTest(unittest.TestCase):
     def setUp(self):
-        self.app = App(Path(__file__).resolve().parents[2] / 'demo' / 'web', history_size=50)
+        self.app = App(Path(__file__).resolve().parents[1] / 'dashboard', history_size=50)
         self.server = self.app.server(0)
-        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -29,7 +29,7 @@ class ServerTest(unittest.TestCase):
     def test_files(self):
         self.assertEqual(self.request('/').status, 200)
         self.assertIn(b'function connect', self.request('/PyServer.js').read())
-        self.assertEqual(self.request('/%2e%2e/demo.py').status, 404)
+        self.assertEqual(self.request('/%2e%2e/manager.py').status, 404)
         self.assertEqual(self.request('/', Host='other.test').status, 403)
 
     def test_address(self):
@@ -190,3 +190,42 @@ class ServerTest(unittest.TestCase):
             self.assertEqual([r.result() for r in waiting], [
                 (200, 1), (400, {'error': 'expected failure'}), (200, 3)])
             self.assertEqual(trace, ['hold', 'released', 1, 2, 3])
+
+    def test_duplicate_actions_and_cached_signature(self):
+        from unittest.mock import patch
+
+        @self.app.api
+        def unique(x):
+            return x
+
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            self.app.api(unique)
+        with patch("PyServer.server.inspect.signature", side_effect=AssertionError):
+            self.assertEqual(json.load(self.request("/api/unique", '{"x": 7}')), 7)
+            self.assertEqual(self.request("/api/unique", "{}").status, 400)
+
+
+class HistoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_byte_budget_and_order(self):
+        from PyServer._messages import Messages, _encode
+        size = len(_encode("emit", "test", b"abc"))
+        m = Messages(5, history_bytes=2 * size)
+        sub = m.subscribe()
+        self.addCleanup(sub.close)
+        m.write("publish", "p", "old")
+        m.write("emit", "test", b"abc")
+        m.write("emit", "test", b"def")
+        m.write("publish", "p", "new")
+        m.write("emit", "test", b"ghi")
+        lost, items = await sub.read()
+        self.assertEqual((lost, [n for n, _ in items]), (1, [3, 4, 5]))
+        with self.assertRaisesRegex(ValueError, "history_bytes"):
+            m.write("emit", "test", bytes(2 * size))
+        self.assertEqual(m.stored_bytes, 2 * size)
+        m.write("publish", "other", 1)
+        m.write("publish", "p", 2)
+        self.assertEqual([n for n, _ in (await sub.read())[1]], [6, 7])
+        m.write("emit", "test", b"jkl")
+        self.assertEqual([n for n, _ in (await sub.read())[1]], [8])
+        with self.assertRaises(ValueError):
+            Messages(5, history_bytes=0)

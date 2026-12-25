@@ -1,17 +1,29 @@
+const decoder = new TextDecoder();
+
 export async function call(name, args = {}) {
-  const response = await fetch('/api/' + encodeURIComponent(name), {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(args)
-  });
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error);
+  let response;
+  const body = JSON.stringify(args);
+  try {
+    response = await fetch('/api/' + encodeURIComponent(name), {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body
+    });
+  } catch (error) {
+    throw new Error('Cannot reach the server for ' + name + '. Check that it is running.', {cause:error});
+  }
+  let result;
+  try {
+    result = await response.json();
+  } catch (error) {
+    throw new Error('Invalid or incomplete response for ' + name + ' (HTTP ' + response.status + ').', {cause:error});
+  }
+  if (!response.ok) throw new Error(result?.error || 'Request failed (HTTP ' + response.status + ').');
   return result;
 }
 
 function decode(data) {
   if (typeof data === 'string') return JSON.parse(data);
   const size = new DataView(data).getUint32(0);
-  const header = new TextDecoder().decode(new Uint8Array(data, 4, size));
+  const header = decoder.decode(new Uint8Array(data, 4, size));
   return {...JSON.parse(header), value: data.slice(4 + size)};
 }
 
@@ -91,15 +103,8 @@ function warnGap(n) {
   console.warn('Missed events', n);
 }
 
-export function connect(receive, status, gap) {
-  // Preserve the original callback API and its independent connection lifetime.
-  if (receive !== undefined) return openSocket(receive, status, gap);
-  if (!stop) {
-    stop = openSocket(dispatch, changeStatus, n => {
-      if (gaps.size) notify(gaps, n);
-      else warnGap(n);
-    });
-  }
+export function connect() {
+  if (!stop) stop = openSocket();
   return disconnect;
 }
 
@@ -110,7 +115,7 @@ export function disconnect() {
   changeStatus(false);
 }
 
-function openSocket(receive, status = () => {}, gap = warnGap) {
+function openSocket() {
   const url = new URL('/ws', location.href);
   url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   let socket, timer, stopped = false, delay = 500;
@@ -119,18 +124,20 @@ function openSocket(receive, status = () => {}, gap = warnGap) {
     socket.binaryType = 'arraybuffer';
     socket.onopen = () => {
       delay = 500;
-      status(true);
+      changeStatus(true);
     };
     socket.onmessage = ({data}) => {
       const msg = decode(data);
-      if (msg.kind === 'gap') gap(msg.missed);
-      else receive(msg.topic, msg.value, msg.kind);
+      if (msg.kind === 'gap') {
+        if (gaps.size) notify(gaps, msg.missed);
+        else warnGap(msg.missed);
+      } else dispatch(msg.topic, msg.value, msg.kind);
     };
     socket.onclose = () => {
       if (stopped) return;
       timer = setTimeout(open, delay);
       delay = Math.min(10000, delay * 2);
-      status(false);
+      changeStatus(false);
     };
   }
   open();
