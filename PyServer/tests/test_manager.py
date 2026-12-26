@@ -75,6 +75,19 @@ app.run()
             self.assertIsNone(self.apps["one"].process)
             self.assertEqual(await version(other), "first")
 
+    async def test_stop_all_keeps_manager_available(self):
+        await self.manager.control("one", "start")
+        await self.ready("one")
+        self.apps["two"].script.write_text("import time; time.sleep(30)")
+        await self.manager.control("two", "start")
+        self.assertEqual(self.apps["two"].state, "starting")
+        await self.manager.stop_all()
+        for app in self.apps.values():
+            self.assertIsNone(app.process)
+            self.assertEqual(app.state, "stopped")
+        await self.manager.control("one", "start")
+        await self.ready("one")
+
     async def test_origin_and_reporting(self):
         await self.manager.control("one", "start")
         url = await self.ready("one")
@@ -125,6 +138,8 @@ app.run()
         original = self.apps["one"]
         await self.manager.register("paper", str(folder))
         self.assertIs(self.apps["one"], original)
+        self.assertIsNone(self.apps["paper"].venv)
+        self.assertEqual(self.apps["paper"].python, Path(sys.executable))
         self.assertEqual(Settings(self.config).apps["paper"].directory / "main.py", script.resolve())
         for name, path in (("paper", folder), ("dup", folder), ("new", script),
                            ("server", folder), ("bad\n[section]", folder), ("new", self.root)):
@@ -139,6 +154,25 @@ app.run()
         self.assertNotIn("paper", Settings(self.config).apps)
         with self.assertRaises(ValueError):
             await self.manager.unregister("paper")
+
+    async def test_register_with_venv(self):
+        folder = self.root / "paper"
+        folder.mkdir()
+        (folder / "main.py").write_text(self.source)
+        venv = self.root / "my env"
+        python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        python.parent.mkdir(parents=True)
+        original = self.config.read_bytes()
+        for invalid in (str(venv), "relative", str(venv) + "\n[other]", 42):
+            with self.assertRaisesRegex(ValueError, "virtual environment"):
+                await self.manager.register("paper", str(folder), invalid)
+            self.assertEqual(self.config.read_bytes(), original)
+            self.assertNotIn("paper", self.apps)
+        python.touch(mode=0o755)
+        await self.manager.register("paper", str(folder), str(venv))
+        for app in (self.apps["paper"], Settings(self.config).apps["paper"]):
+            self.assertEqual(app.venv, venv)
+            self.assertEqual(app.python, python)
 
     async def test_external_edit_is_preserved(self):
         self.config.write_text("# edited externally\n[server]\nport = 9000\n")

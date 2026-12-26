@@ -2,12 +2,9 @@
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 body,h1,h2,p{margin:0}
-header{background:white;border-bottom:1px solid #dfe4ed}
-header div,main{max-width:970px;padding:0 24px;margin:auto}
-header div,.controls,article{display:flex;align-items:center;gap:10px}
-header div{height:68px;justify-content:space-between}
-strong{font-size:18px;letter-spacing:-.5px}
-main{padding-block:48px}
+main{max-width:970px;padding:48px 24px;margin:auto}
+.heading,.controls,article{display:flex;align-items:center;gap:10px}
+.heading{flex-direction:column;align-items:flex-start;gap:0}
 h1{font-size:30px;letter-spacing:-1px}
 h2{font-size:18px;letter-spacing:-.3px;margin-bottom:3px}
 article h2:before{content:"";display:inline-block;width:9px;height:9px;background:#98a4b7;border-radius:50%;margin-right:10px}
@@ -29,7 +26,7 @@ button:hover{background:#f2f4ff}
 button:disabled{opacity:.6}
 .primary{background:#384ec9;color:white;border-color:transparent}
 .primary:hover{background:#253eb0}
-#confirmRemove,[data-action=stop]{color:#ac3239}
+#confirmRemove,#stopAll,[data-action=stop]{color:#ac3239}
 @media(max-width:640px){main{padding:28px 14px}article{padding:18px}.controls{margin-top:6px;flex-wrap:wrap}}
 .field{display:flex;align-items:center;justify-content:space-between;gap:10px}
 
@@ -48,11 +45,11 @@ dialog .controls{justify-content:flex-end;margin-top:24px}
 #iniPath,#iniNotice{overflow-wrap:anywhere;margin:10px 0;color:#546078;font-size:13px}
 #iniNotice:empty{display:none}
 #iniText{margin:16px 0 0;max-height:52vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f8fb;border:1px solid #dce1ec;border-radius:8px;padding:16px;font:13px/1.6 ui-monospace,monospace;user-select:text}
-#connection{margin-right:auto}
+#connection{font-size:inherit;overflow-wrap:anywhere}
 #manage{margin-top:36px;border-top:1px solid #dce3ee;padding-top:24px}
-.management{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;max-width:320px;margin-top:12px}
+.management{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;max-width:650px;margin-top:12px}
 .management button{display:flex;align-items:center;justify-content:center;gap:7px;padding:10px 4px}
 .management span{font:500 19px/1 system-ui;color:#384ec9}
 #removeName{width:100%;font:inherit;font-size:14px;padding:9px;color:inherit;background:white;border:1px solid #b8c6d8;border-radius:6px}
 button:disabled{cursor:default}
-@media(max-width:440px){header div{padding:0 14px}#connection{font-size:11px;overflow-wrap:anywhere}#viewIni{flex:none;padding:8px}}
+@media(max-width:640px){.management{grid-template-columns:repeat(2,minmax(0,1fr))}}

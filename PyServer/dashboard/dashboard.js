@@ -50,14 +50,33 @@ $('removeForm').onsubmit = async event => {
 };
 
 const running = new Set();
+const stopAll = $('stopAll');
+let stoppingAll = false;
 
 function updateSummary() {
   $('summary').textContent = rows.size ? running.size + ' of ' + rows.size + ' running' :
     'Choose Add app to register your first folder.';
+  stopAll.disabled = stoppingAll || (!running.size && !$('apps').querySelector('[data-state=starting]'));
 }
+
+stopAll.onclick = async () => {
+  stoppingAll = true;
+  stopAll.disabled = true;
+  $('stopError').hidden = true;
+  try {
+    await call('stop_all');
+  } catch (err) {
+    $('stopError').textContent = err.message;
+    $('stopError').hidden = false;
+  } finally {
+    stoppingAll = false;
+    updateSummary();
+  }
+};
 
 const dialog = $('registration');
 const folder = $('folder');
+const venv = $('venv');
 const shortcut = $('name');
 let suggested = '';
 $('prefix').textContent = location.host + '/';
@@ -74,27 +93,31 @@ folder.oninput = () => {
   if (!shortcut.value || shortcut.value === suggested) shortcut.value = slug;
   suggested = slug;
 };
-$('browse').onclick = async () => {
-  $('browse').disabled = true;
+async function browse(input) {
+  $('browse').disabled = $('browseVenv').disabled = true;
   $('problem').textContent = '';
   try {
-    const path = await call('choose_folder');
+    const path = await call('choose_folder', {venv:input === venv});
     if (path && dialog.open) {
-      folder.value = path;
-      folder.oninput();
-      shortcut.select();
+      input.value = path;
+      if (input === folder) {
+        folder.oninput();
+        shortcut.select();
+      }
     }
   } catch (err) {
     $('problem').textContent = err.message;
   } finally {
-    $('browse').disabled = false;
+    $('browse').disabled = $('browseVenv').disabled = false;
   }
-};
+}
+$('browse').onclick = () => browse(folder);
+$('browseVenv').onclick = () => browse(venv);
 $('form').onsubmit = async event => {
   event.preventDefault();
   $('save').disabled = true;
   try {
-    await call('register', {folder:folder.value, name:shortcut.value.trim()});
+    await call('register', {folder:folder.value, name:shortcut.value.trim(), venv:venv.value.trim()});
     dialog.close();
   } catch (err) {
     $('problem').textContent = err.message;
@@ -112,8 +135,6 @@ function create(name) {
   row.onclick = async event => {
     const action = event.target.dataset.action;
     if (!action) return;
-    if (!confirm((action === 'restart' ? 'Restart ' : 'Stop ') +
-        name + '? Unsaved work in connected tabs may be lost.')) return;
     try {
       await call('control',{name,action});
     } catch (err) {

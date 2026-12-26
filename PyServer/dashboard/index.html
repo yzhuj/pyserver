@@ -3,14 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PyServer · Applications</title>
+<title>PyServer Applications</title>
 <link rel="stylesheet" href="/style.css">
 <script type="module" src="/dashboard.js"></script>
 </head>
 <body>
-<header><div><strong>PyServer</strong><small id="connection">Connecting…</small><button id="viewIni">View INI file</button></div></header>
 <main>
-<h1>Applications</h1>
+<div class="heading">
+  <h1>PyServer Applications</h1>
+  <small id="connection">Connecting…</small>
+</div>
 <dialog id="iniDialog" aria-labelledby="iniTitle">
   <div class="iniHeading"><h2 id="iniTitle">INI file</h2><button id="closeIni">Close</button></div>
   <p id="iniPath"></p>
@@ -20,11 +22,13 @@
 <dialog id="registration" aria-labelledby="dialog-title">
 <form id="form">
 <h2 id="dialog-title">Add app</h2>
-<p>Choose a trusted folder containing <code>main.py</code>. Click its shortcut to launch it.</p>
+<p>Choose a trusted folder containing <code>main.py</code>.</p>
 <label for="folder">App folder</label>
 <div class="field"><input id="folder" placeholder="Full folder path" autocomplete="off" required><button type="button" id="browse">Browse…</button></div>
 <label for="name">Shortcut</label>
 <div class="field"><span id="prefix"></span><input id="name" placeholder="my-app" required autocomplete="off" spellcheck="false" autocapitalize="none"></div>
+<label for="venv">Virtual environment (venv, optional)</label>
+<div class="field"><input id="venv" placeholder="Use PyServer’s Python" autocomplete="off" spellcheck="false"><button type="button" id="browseVenv" aria-label="Browse for virtual environment">Browse…</button></div>
 <p class="error" id="problem" role="alert"></p>
 <div class="controls"><button type="button" id="cancel">Cancel</button><button class="primary" id="save">Add app</button></div>
 </form>
@@ -45,7 +49,10 @@
   <div class="management">
     <button id="add"><span aria-hidden="true">+</span>Add app</button>
     <button id="remove" disabled><span aria-hidden="true">−</span>Remove app</button>
+    <button id="viewIni">View INI file</button>
+    <button id="stopAll" disabled>Stop All</button>
   </div>
+  <p class="error" id="stopError" role="alert" hidden></p>
 </section>
 <dialog id="removal" aria-labelledby="removeTitle">
   <form id="removeForm">

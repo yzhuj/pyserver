@@ -14,21 +14,23 @@ from ._process import Child
 from .server import App, _authority
 
 
-def choose_folder():
+def choose_folder(venv=False):
     """Use a separate process so the native dialog owns its GUI thread."""
+    title = "Choose a virtual environment folder" if venv else "Choose a PyServer app folder"
     if sys.platform == "darwin":
-        command = ["/usr/bin/osascript", "-e", """try
-            return POSIX path of (choose folder with prompt "Choose a PyServer app folder")
+        command = ["/usr/bin/osascript", "-e", f"""try
+            return POSIX path of (choose folder with prompt "{title}")
         on error number -128
             return ""
         end try"""]
     else:
-        command = [sys.executable, "-c", """import tkinter as tk
+        command = [sys.executable, "-c", """import sys
+import tkinter as tk
 from tkinter import filedialog
 root = tk.Tk()
 root.withdraw()
-print(filedialog.askdirectory(title="Choose a PyServer app folder", mustexist=True) or "")
-"""]
+print(filedialog.askdirectory(title=sys.argv[1], mustexist=True) or "")
+""", title]
     try:
         result = subprocess.run(command, capture_output=True, text=True, check=True)
     except (OSError, subprocess.CalledProcessError) as exc:
@@ -48,6 +50,7 @@ class Manager(App):
         self.api(self.register)
         self.api(self.unregister)
         self.api(concurrent=True)(self.control)
+        self.api(concurrent=True)(self.stop_all)
         self.publish("apps", list(self.apps))
         for app in self.apps.values():
             self.notify(app)
@@ -58,10 +61,10 @@ class Manager(App):
     def view_ini(self):
         return self.settings.view()
 
-    async def register(self, name, folder):
+    async def register(self, name, folder, venv=""):
         if self.closing:
             raise ValueError("Manager is shutting down")
-        entry = await asyncio.to_thread(self.settings.add, name, folder)
+        entry = await asyncio.to_thread(self.settings.add, name, folder, venv)
         app = Child(entry, self.settings.port, self.notify)
         self.apps[name] = app
         self.notify(app)
@@ -109,10 +112,13 @@ class Manager(App):
 
     async def close(self, site):
         self.closing = True
+        await self.stop_all()
 
+    async def stop_all(self):
         async def stop(app):
             async with app.lock:
-                await app.stop()
+                if app.process:
+                    await app.stop()
         await asyncio.gather(*(stop(app) for app in self.apps.values()))
 
 

@@ -27,6 +27,10 @@ def _check_name(name):
                          "Use lowercase letters, digits, - or _. server, ws and api are reserved.")
 
 
+def _venv_python(venv):
+    return venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
 @dataclass(frozen=True)
 class AppConfig:
     name: str
@@ -65,7 +69,7 @@ class Settings:
             venv = self._path(section["venv"]) if section.get("venv") else None
             python = Path(sys.executable)
             if venv:
-                python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+                python = _venv_python(venv)
             elif section.get("python"):
                 python = self._path(section["python"])
             self.apps[name] = AppConfig(name, directory, python, venv)
@@ -100,7 +104,7 @@ class Settings:
                 temp.unlink(missing_ok=True)
         self.data = data
 
-    def add(self, name, folder):
+    def add(self, name, folder, venv=""):
         _check_name(name)
         if name in self.apps:
             raise ValueError("That shortcut is already in use.")
@@ -120,8 +124,22 @@ class Settings:
             raise ValueError("Cannot access that folder.") from exc
         if directory in self.directories:
             raise ValueError(f"This folder is already registered as {self.directories[directory]}.")
-        entry = AppConfig(name, directory, Path(sys.executable))
-        self._save(self.data.decode("utf-8") + f"\n[{name}]\npath = {directory}\n")
+        if not isinstance(venv, str) or any(c in venv for c in "\r\n\0"):
+            raise ValueError("Enter a virtual environment folder or leave it blank.")
+        section = f"\n[{name}]\npath = {directory}\n"
+        environment = None
+        python = Path(sys.executable)
+        if venv.strip():
+            try:
+                environment = Path(venv.strip()).expanduser()
+                python = _venv_python(environment)
+                if not environment.is_absolute() or not python.is_file() or not os.access(python, os.X_OK):
+                    raise ValueError("Choose a virtual environment folder containing a Python executable.")
+            except (RuntimeError, OSError) as exc:
+                raise ValueError("Cannot access that virtual environment.") from exc
+            section += f"venv = {environment}\n"
+        entry = AppConfig(name, directory, python, environment)
+        self._save(self.data.decode("utf-8") + section)
         self.apps[name] = entry
         self.directories[directory] = name
         return entry

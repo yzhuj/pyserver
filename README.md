@@ -48,8 +48,9 @@ Run `python3 run.py` from the PyServer folder. The launcher uses the project's `
 
 1. Open [the dashboard](http://localhost:8000/) and click **Add app** under **Manage apps**.
 2. Click **Browse** or enter a full directory path. Choose a trusted folder with a regular `main.py` directly inside it. The picker runs on the server computer. If the native dialog is unavailable, paste the path without quotes. You can use `~` for your home folder.
-3. Edit the suggested shortcut if needed. For example, use `latex` for the LaTeX Editor. Click **Add app** to save it. Registration leaves the app stopped. The new shortcut appears in all dashboards immediately.
-4. Click the linked **/latex** heading or bookmark [localhost:8000/latex](http://localhost:8000/latex) for the example above. Starting an app runs its code with your account's permissions.
+3. Edit the suggested shortcut if needed. For example, use `latex` for the LaTeX Editor.
+4. To use a separate Python environment, browse for its folder or enter its full path, such as `~/.venvs/latex`. Leave **Virtual environment** blank to use the manager’s Python. Click **Add app** to save the registration. The app appears in all dashboards and stays stopped until you open it.
+5. Click the linked **/latex** heading or bookmark [localhost:8000/latex](http://localhost:8000/latex) for the example above. Starting an app runs its code with your account's permissions.
 
 To deregister an app, save any work, **Stop** it, then click **Remove app** under **Manage apps**. Choose the app and confirm with **Remove app**. Running apps are marked **stop first**. This removes its INI section and shortcut, leaving the project files intact. You can remove a missing or failed app too. Re-adding the folder creates a fresh registration.
 
@@ -60,13 +61,14 @@ Browser ↔ 127.0.0.1:<assigned port> ↔ editor process (HTTP and WebSocket)
 
 - Click **/appname** beside the status dot to open the app in a new tab. PyServer starts it in its own directory if needed. Opening the same shortcut again reuses the running process. The manager reserves its loopback port, so a second manager on that port cannot start.
 - **Restart** stops just that app and runs the saved Python code again and tries to reuse its port. If the port is busy, PyServer picks a free one and displays a notice. Reopen the shortcut to reach the new port. In-memory state resets. Refresh open tabs for new HTML, CSS or JavaScript. **Stop** releases the port. Use the shortcut next time.
-- **Ctrl+C** stops the manager and all its children. Save work in every tab before restart or shutdown. Closing the dashboard leaves everything running.
+- **Stop All** under **Manage apps** stops all running and starting apps and leaves the dashboard available. **Stop**, **Stop All** and **Restart** act without confirmation. Save your work first.
+- **Ctrl+C** stops the manager and all its children. Closing the dashboard leaves everything running.
 - The dashboard shows process IDs, ports, startup times and connected WebSockets. Counts represent connections, not unique people. Changes arrive over WebSockets without polling. The terminal shows the apps’ standard output and errors. App traffic goes directly to the child.
 - After ten seconds in **Starting**, check for a native picker, errors in the terminal and the PyServer version in the app’s environment. PyServer keeps waiting so you can finish selecting a folder. Use **Stop** to cancel.
 
 ### Configuration
 
-Click **View INI file** in the header to see the active path and current file contents in a read-only dialog. Reopen it to see changes on disk. The terminal also prints the active INI path. To use a separate configuration, run `python3 run.py --config /path/to/apps.ini`. If the file is missing at launch or when viewed, PyServer creates it with host `127.0.0.1`, port `8000` and no app sections. Its parent directory must exist. If this happens while running, restart to use the new settings. Relative config paths use the terminal's working directory. A previous `pyserver.ini` beside `run.py` is only loaded if specified explicitly. To migrate, copy its sections to `~/.pyserver.ini` and adjust relative paths.
+Click **View INI file** under **Manage apps** to see the active path and current file contents in a read-only dialog. Reopen it to see changes on disk. The terminal also prints the active INI path. To use a separate configuration, run `python3 run.py --config /path/to/apps.ini`. If the file is missing at launch or when viewed, PyServer creates it with host `127.0.0.1`, port `8000` and no app sections. Its parent directory must exist. If this happens while running, restart to use the new settings. Relative config paths use the terminal's working directory. A previous `pyserver.ini` beside `run.py` is only loaded if specified explicitly. To migrate, copy its sections to `~/.pyserver.ini` and adjust relative paths.
 
 ```ini
 [server]
