@@ -1,9 +1,26 @@
-import {call,on,onConnect,onDisconnect} from '/PyServer.js';
+import {call, on, onConnect, onDisconnect} from '/pyserver.js';
+import {setApplications} from './users.js';
 
 const $ = id => document.getElementById(id);
 const rows = new Map();
-onConnect(() => { $('connection').textContent = location.host; });
-onDisconnect(() => { $('connection').textContent = 'Disconnected · Retrying…'; });
+onConnect(() => { $('connection').hidden = true; });
+onDisconnect(() => {
+  $('network').hidden = true;
+  $('connection').textContent = 'Disconnected · Retrying…';
+  $('connection').hidden = false;
+});
+
+on('network', network => {
+  for (const name of ['admin', 'remote', 'proxy']) {
+    const {host, port, enabled, origin} = network[name];
+    const [, state, address, url] = $(name + 'Listener').cells;
+    state.className = enabled ? 'enabled' : 'disabled';
+    state.textContent = enabled ? 'On' : 'Off';
+    address.textContent = host + ':' + port;
+    url.textContent = origin || '';
+  }
+  $('network').hidden = false;
+});
 
 $('viewIni').onclick = async () => {
   $('iniPath').textContent = '';
@@ -14,12 +31,30 @@ $('viewIni').onclick = async () => {
     const ini = await call('view_ini');
     $('iniPath').textContent = ini.path;
     $('iniText').textContent = ini.text;
-    $('iniNotice').textContent = ini.changed ? 'Settings on disk have changed. Restart PyServer to apply them.' : '';
+    $('iniNotice').textContent = ini.changed ? 'Settings on disk have changed. Restart pyserver to apply them.' : '';
   } catch (err) {
     $('iniNotice').textContent = err.message;
   }
 };
 $('closeIni').onclick = () => $('iniDialog').close();
+
+$('editIni').onclick = async () => {
+  const button = $('editIni');
+  const notice = $('editNotice');
+  button.disabled = true;
+  notice.hidden = false;
+  notice.className = 'info';
+  notice.textContent = 'Opening the INI file…';
+  try {
+    await call('edit_ini');
+    notice.textContent = 'Save your changes in the editor, then restart pyserver to apply them.';
+  } catch (err) {
+    notice.className = 'error';
+    notice.textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+};
 
 const removeName = $('removeName');
 const removal = $('removal');
@@ -50,13 +85,14 @@ $('removeForm').onsubmit = async event => {
 };
 
 const running = new Set();
+const starting = new Set();
 const stopAll = $('stopAll');
 let stoppingAll = false;
 
 function updateSummary() {
   $('summary').textContent = rows.size ? running.size + ' of ' + rows.size + ' running' :
     'Choose Add app to register your first folder.';
-  stopAll.disabled = stoppingAll || (!running.size && !$('apps').querySelector('[data-state=starting]'));
+  stopAll.disabled = stoppingAll || (!running.size && !starting.size);
 }
 
 stopAll.onclick = async () => {
@@ -78,10 +114,14 @@ const dialog = $('registration');
 const folder = $('folder');
 const venv = $('venv');
 const shortcut = $('name');
+const pickerStatus = $('pickerStatus');
 let suggested = '';
+let registration = 0;
 $('prefix').textContent = location.host + '/';
 $('add').onclick = () => {
+  registration++;
   $('form').reset();
+  pickerStatus.hidden = !$('browse').disabled;
   $('problem').textContent = '';
   suggested = '';
   dialog.showModal();
@@ -94,21 +134,31 @@ folder.oninput = () => {
   suggested = slug;
 };
 async function browse(input) {
+  const current = registration;
+  const original = input.value;
+  let notice = '';
   $('browse').disabled = $('browseVenv').disabled = true;
   $('problem').textContent = '';
+  pickerStatus.textContent = 'Waiting for the folder picker on the computer running pyserver…';
+  pickerStatus.hidden = false;
   try {
     const path = await call('choose_folder', {venv:input === venv});
-    if (path && dialog.open) {
-      input.value = path;
-      if (input === folder) {
-        folder.oninput();
-        shortcut.select();
-      }
+    if (!dialog.open || current !== registration || input.value !== original) return;
+    if (!path) {
+      notice = 'Folder selection canceled.';
+      return;
+    }
+    input.value = path;
+    if (input === folder) {
+      folder.oninput();
+      shortcut.select();
     }
   } catch (err) {
-    $('problem').textContent = err.message;
+    if (dialog.open && current === registration) $('problem').textContent = err.message;
   } finally {
     $('browse').disabled = $('browseVenv').disabled = false;
+    pickerStatus.textContent = notice;
+    pickerStatus.hidden = !notice;
   }
 }
 $('browse').onclick = () => browse(folder);
@@ -126,11 +176,11 @@ $('form').onsubmit = async event => {
   }
 };
 
-function create(name) {
+function create(name, index) {
   const row = $('row').content.firstElementChild.cloneNode(true);
   const link = row.querySelector('a');
   const shortcut = '/' + name;
-  link.href = shortcut;
+  link.href = shortcut + '/';
   link.textContent = shortcut;
   row.onclick = async event => {
     const action = event.target.dataset.action;
@@ -143,10 +193,11 @@ function create(name) {
       warning.hidden = false;
     }
   };
-  $('apps').append(row);
+  const apps = $('apps');
+  apps.insertBefore(row, apps.children.item(index));
   const option = new Option(name, name);
   option.disabled = true;
-  removeName.add(option);
+  removeName.add(option, index + 1); // Keep the placeholder first.
   const entry = {row, option};
   rows.set(name, entry);
   row.hidden = true;
@@ -171,6 +222,8 @@ function update({row, option}, app) {
   row.querySelector('h2').title = app.path + '\n' + app.environment;
   if (live) running.add(app.name);
   else running.delete(app.name);
+  if (app.state === 'starting') starting.add(app.name);
+  else starting.delete(app.name);
   updateSummary();
   option.disabled = !!app.pid;
   option.text = app.name + (app.pid ? ' (stop first)' : '');
@@ -194,11 +247,14 @@ on('apps', names => {
       entry.option.remove();
       rows.delete(name);
       running.delete(name);
+      starting.delete(name);
     }
   }
-  for (const name of names) {
-    if (!rows.has(name)) create(name);
+  const sorted = [...names].sort();
+  for (const [index, name] of sorted.entries()) {
+    if (!rows.has(name)) create(name, index);
   }
+  setApplications(sorted, current);
   $('remove').disabled = !names.length;
   if (!names.length && removal.open) removal.close();
   removeName.onchange();

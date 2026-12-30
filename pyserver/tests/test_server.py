@@ -6,7 +6,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 
 import aiohttp
-from PyServer import App
+from pyserver import App
 
 
 class ServerTest(unittest.TestCase):
@@ -28,7 +28,7 @@ class ServerTest(unittest.TestCase):
 
     def test_files(self):
         self.assertEqual(self.request('/').status, 200)
-        self.assertIn(b'function connect', self.request('/PyServer.js').read())
+        self.assertIn(b'function connect', self.request('/pyserver.js').read())
         self.assertEqual(self.request('/%2e%2e/manager.py').status, 404)
         self.assertEqual(self.request('/', Host='other.test').status, 403)
 
@@ -85,6 +85,18 @@ class ServerTest(unittest.TestCase):
                     await late.receive_bytes()
                     self.app.emit('log', 'new')
                     self.assertEqual((await late.receive_json())['value'], 'new')
+
+    def test_binary_frames_snapshot_buffers(self):
+        from pyserver.server import _encode
+
+        data = bytearray(b"abcdef")
+        for source in (data, memoryview(data), memoryview(data)[::2], memoryview(data).cast("H")):
+            with self.subTest(source=source):
+                expected = bytes(source)
+                frame = _encode("publish", "frame", source)
+                data[0] += 1
+                self.assertIsInstance(frame, bytes)
+                self.assertEqual(frame[4 + int.from_bytes(frame[:4], "big"):], expected)
 
     def test_overflow(self):
         # Synchronous burst inside the event loop forces a deterministic backlog.
@@ -200,14 +212,14 @@ class ServerTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             self.app.api(unique)
-        with patch("PyServer.server.inspect.signature", side_effect=AssertionError):
+        with patch("pyserver.server.inspect.signature", side_effect=AssertionError):
             self.assertEqual(json.load(self.request("/api/unique", '{"x": 7}')), 7)
             self.assertEqual(self.request("/api/unique", "{}").status, 400)
 
 
 class HistoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_byte_budget_and_order(self):
-        from PyServer._messages import Messages, _encode
+        from pyserver.server import Messages, _encode
         size = len(_encode("emit", "test", b"abc"))
         m = Messages(5, history_bytes=2 * size)
         sub = m.subscribe()

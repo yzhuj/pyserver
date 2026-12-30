@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pyserver Applications</title>
+<link rel="stylesheet" href="/_access.css">
+<script type="module" src="/_access.js"></script>
+</head>
+<body>
+<main>
+<div class="heading">
+  <h1>pyserver Applications</h1>
+  <p id="status" role="status">Checking this browser…</p>
+</div>
+<section id="approval" hidden>
+  <h2>Authorize this browser</h2>
+  <p>Send this public key to your administrator. Once they approve it, check access again.</p>
+  <textarea readonly id="key" rows="4" aria-label="Browser public key"></textarea>
+  <div class="controls">
+    <button id="copy">Copy public key</button>
+    <button class="primary" id="check">Check access</button>
+  </div>
+</section>
+<div id="apps"></div>
+<button id="forget" hidden>Forget this browser</button>
+</main>
+</body>
+</html>

@@ -1,12 +1,37 @@
 const decoder = new TextDecoder();
+const base = new URL('.', import.meta.url);
+let renewal;
+function renew() {
+  if (!renewal) renewal = (async () => {
+    const status = await fetch('/auth/apps');
+    if (status.status === 401) {
+      const {authenticate} = await import('/_identity.js');
+      if (await authenticate()) {
+        location.reload();
+        throw Error('Browser access revoked.');
+      }
+    } else if (!status.ok) throw Error('Cannot check access.');
+    else if (!(await status.json()).apps.includes(base.pathname.split('/')[1])) {
+      location.replace('/');
+      throw Error('Application access revoked.');
+    }
+  })().finally(() => { renewal = null; });
+  return renewal;
+}
 
 export async function call(name, args = {}) {
   let response;
   const body = JSON.stringify(args);
   try {
-    response = await fetch('/api/' + encodeURIComponent(name), {
+    const send = () => fetch(new URL('./api/' + encodeURIComponent(name), base), {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body
     });
+    response = await send();
+    // Only retry a request the gateway explicitly rejected before dispatch.
+    if (response.status === 401 && response.headers.get('X-Session') === 'expired') {
+      await renew();
+      response = await send();
+    }
   } catch (error) {
     throw new Error('Cannot reach the server for ' + name + '. Check that it is running.', {cause:error});
   }
@@ -116,8 +141,8 @@ export function disconnect() {
 }
 
 function openSocket() {
-  const url = new URL('/ws', location.href);
-  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const url = new URL('./ws', base);
+  url.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
   let socket, timer, stopped = false, delay = 500;
   function open() {
     socket = new WebSocket(url);
@@ -133,8 +158,12 @@ function openSocket() {
         else warnGap(msg.missed);
       } else dispatch(msg.topic, msg.value, msg.kind);
     };
-    socket.onclose = () => {
+    socket.onclose = async event => {
       if (stopped) return;
+      if (base.protocol === 'https:' && (event?.code === 4001 || !online)) {
+        try { await renew(); } catch { /* Retry with backoff if offline. */ }
+        if (stopped) return;
+      }
       timer = setTimeout(open, delay);
       delay = Math.min(10000, delay * 2);
       changeStatus(false);

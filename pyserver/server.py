@@ -1,25 +1,52 @@
 """Local browser applications with HTTP actions and WebSocket updates."""
 import asyncio
-import errno
 import inspect
 import json
 import logging
 import os
+import secrets
 import socket
 import threading
-from collections import defaultdict
+from collections import OrderedDict, defaultdict, deque
 from contextlib import nullcontext, suppress
 from ipaddress import ip_address
+from itertools import islice
 from pathlib import Path
 
 from aiohttp import web
-
-from ._messages import Messages
 
 
 def _authority(ip, port):
     host = f"[{ip}]" if ":" in ip else ip
     return host if port == 80 else f"{host}:{port}"
+
+
+async def _run_blocking(function, /, *args, **kwargs):
+    """Keep the caller's lock until the worker finishes, even on cancellation."""
+    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        await worker
+        raise
+
+
+async def _stream_updates(ws, send, source):
+    """Close both halves when the publisher or the browser disconnects."""
+    async def publish():
+        try:
+            await send(ws, source)
+        finally:
+            await ws.close()
+
+    sender = asyncio.create_task(publish())
+    try:
+        async for _ in ws:
+            await ws.close(code=1003, message=b"Use HTTP POST for commands")
+    finally:
+        sender.cancel()
+        with suppress(asyncio.CancelledError, ConnectionError):
+            await sender
 
 
 class App:
@@ -61,33 +88,31 @@ class App:
         """Register manager routes before the static file fallback."""
 
     def server(self, port=8000, *, ip="127.0.0.1"):
-        if "PYSERVER_MANAGER_PORT" in os.environ:
-            # A restart requests the previous port. Initial launches request port zero.
-            ip, port = "127.0.0.1", int(os.environ.get("PYSERVER_APP_PORT", "0"))
+        managed = "PYSERVER_CONTROL_PORT" in os.environ
+        if managed:
+            ip, port = "127.0.0.1", 0
         if type(port) is not int or not 0 <= port <= 65535:
             raise ValueError("Port must be an integer from 0 to 65535")
         address = ip_address("127.0.0.1" if ip == "localhost" else ip)
-        try:
-            return _AppServer(address, port, self)
-        except OSError as exc:
-            if exc.errno != errno.EADDRINUSE or not port or "PYSERVER_MANAGER_PORT" not in os.environ:
-                raise
-            # A different process claimed the old port during restart.
-            return _AppServer(address, 0, self)
+        return _AppServer(address, port, self, managed)
 
     def run(self, port=8000, *, ip="127.0.0.1"):
         with self.server(port, ip=ip) as server:
-            address = ip_address(server.server_address[0])
-            if not address.is_loopback:
-                print(f"Warning: listening on {address} without authentication or TLS.")
-            if address.is_unspecified:
-                address = "::1" if address.version == 6 else "127.0.0.1"
-            host = _authority(str(address), server.server_port)
-            print(f"Open http://{host}/  (Ctrl+C to stop)", flush=True)
+            if not server.managed:
+                address = ip_address(server.server_address[0])
+                if not address.is_loopback:
+                    print(f"Warning: listening on {address} without authentication or TLS.")
+                if address.is_unspecified:
+                    address = "::1" if address.version == 6 else "127.0.0.1"
+                host = _authority(str(address), server.server_port)
+                print(f"Open http://{host}/  (Ctrl+C to stop)", flush=True)
             try:
                 server.serve_forever()
             except KeyboardInterrupt:
                 pass
+
+
+CHILD_KEY = web.AppKey("gateway_token", str)
 
 
 @web.middleware
@@ -97,13 +122,11 @@ async def _local_origin(request, handler):
     if ip in ("127.0.0.1", "::1"):
         hosts.add(_authority("localhost", port))
     host = request.headers.get("Host")
-    manager = os.environ.get("PYSERVER_MANAGER_PORT")
-    if (manager and host in hosts and request.method == "GET" and request.path == "/"
-            and request.headers.get("Sec-Fetch-Mode") == "navigate"
-            and request.headers.get("Sec-Fetch-Dest") == "document"
-            and request.headers.get("Referer") in
-            {f"http://{_authority(h, int(manager))}/" for h in ("localhost", "127.0.0.1")}):
-        return await handler(request)
+    expected = request.app.get(CHILD_KEY)
+    if expected is not None:
+        provided = request.headers.get("X-Pyserver-Child", "")
+        if not provided.isascii() or not secrets.compare_digest(expected, provided):
+            raise web.HTTPForbidden(text="Use the manager URL.")
     if (host not in hosts or request.headers.get("Origin", "http://" + host) != "http://" + host
             or request.headers.get("Sec-Fetch-Site") not in (None, "none", "same-origin")):
         return web.json_response({"error": "Use the printed local URL"}, status=403)
@@ -121,7 +144,8 @@ async def _headers(request, response):
 
 class _AppServer:
     """Synchronous server lifecycle around one aiohttp event loop."""
-    def __init__(self, address, port, app):
+    def __init__(self, address, port, app, managed):
+        self.managed = managed
         self.app = app
         family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
         self.socket = socket.create_server((str(address), port), family=family)
@@ -166,6 +190,8 @@ class _AppServer:
         self._stop = asyncio.Event()
         self._started.set()
         site = web.Application(middlewares=[_local_origin], client_max_size=1048577)
+        if self.managed:
+            site[CHILD_KEY] = os.environ.pop("PYSERVER_GATEWAY_TOKEN")
         site.on_response_prepare.append(_headers)
         site.on_shutdown.append(self._close_clients)
         site.router.add_post("/api/{name}", self._command)
@@ -176,7 +202,7 @@ class _AppServer:
         await runner.setup()
         try:
             await web.SockSite(runner, self.socket).start()
-            if "PYSERVER_MANAGER_PORT" in os.environ:
+            if self.managed:
                 await self._monitor_manager()
             else:
                 await self._stop.wait()
@@ -208,17 +234,22 @@ class _AppServer:
     async def _close_clients(self, site):
         await asyncio.gather(*(ws.close(code=1001) for ws in tuple(self.clients)))
 
+    def _resolve_file(self, name):
+        try:
+            path = (self.app.root / name).resolve()
+            if path.is_relative_to(self.app.root) and path.is_file():
+                return path
+        except (ValueError, OSError, RuntimeError):
+            pass
+        raise web.HTTPNotFound()
+
     async def _file(self, request):
         name = request.match_info["path"] or "index.html"
-        if name == "PyServer.js":
+        if name == "pyserver.js":
             path = Path(__file__).with_name(name)
         else:
-            try:
-                path = (self.app.root / name).resolve()
-                if not path.is_relative_to(self.app.root) or not path.is_file():
-                    raise ValueError
-            except (ValueError, OSError, RuntimeError):
-                raise web.HTTPNotFound()
+            # Cloud-backed app directories may stall during path and symlink checks.
+            path = await asyncio.to_thread(self._resolve_file, name)
         headers = {"Content-Type": "text/javascript"} if path.suffix == ".js" else {}
         return web.FileResponse(path, headers=headers)
 
@@ -242,14 +273,7 @@ class _AppServer:
                 if is_async:
                     result = await action(**args)
                 else:
-                    # Cancelling an HTTP task cannot stop a running Python thread.
-                    # Keep the queue occupied until the worker actually finishes.
-                    worker = asyncio.create_task(asyncio.to_thread(action, **args))
-                    try:
-                        result = await asyncio.shield(worker)
-                    except asyncio.CancelledError:
-                        await worker
-                        raise
+                    result = await _run_blocking(action, **args)
                 body = json.dumps(result, allow_nan=False)
             return web.Response(text=body, content_type="application/json")
         except ValueError as exc:
@@ -265,34 +289,130 @@ class _AppServer:
             await ws.prepare(request)
             self.clients.add(ws)
             self._report()
-            sender = asyncio.create_task(self._send(ws, sub))
-            try:
-                async for message in ws:
-                    # Commands use HTTP. aiohttp handles ping/pong and close frames.
-                    await ws.close(code=1003, message=b"Use HTTP POST for commands")
-            finally:
-                sender.cancel()
-                with suppress(asyncio.CancelledError, ConnectionError):
-                    await sender
+            await _stream_updates(ws, self._send, sub)
         finally:
             sub.close()
             self.clients.discard(ws)
             self._report()
         return ws
 
-    async def _send(self, ws, sub):
+    @staticmethod
+    async def _send(ws, sub):
         items, sub.initial = sub.initial, []
-        try:
-            while True:
-                for _, data in items:
-                    if isinstance(data, bytes):
-                        await ws.send_bytes(data)
-                    else:
-                        await ws.send_str(data)
-                items.clear()
-                lost, items = await sub.read()
-                if lost:
-                    await ws.send_json({"kind": "gap", "missed": lost})
-        finally:
-            if not ws.closed:
-                await ws.close()
+        while True:
+            for _, data in items:
+                if isinstance(data, bytes):
+                    await ws.send_bytes(data)
+                else:
+                    await ws.send_str(data)
+            items.clear()
+            lost, items = await sub.read()
+            if lost:
+                await ws.send_json({"kind": "gap", "missed": lost})
+
+
+def _encode(kind, topic, value):
+    if not isinstance(topic, str) or not topic:
+        raise ValueError("Expected a non-empty topic string")
+    metadata = {"kind": kind, "topic": topic}
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        header = json.dumps(metadata, separators=(",", ":")).encode()
+        # Concatenation already copies a contiguous buffer into the immutable frame.
+        if isinstance(value, memoryview) and not value.c_contiguous:
+            value = value.tobytes()
+        return len(header).to_bytes(4, "big") + header + value
+    return json.dumps({**metadata, "value": value}, allow_nan=False, separators=(",", ":"))
+
+
+class Messages:
+    """One shared event history, plus replaceable state for each topic."""
+    def __init__(self, history_size, history_bytes=None):
+        if type(history_size) is not int or history_size < 1:
+            raise ValueError("history_size must be a positive integer")
+        if history_bytes is not None and (type(history_bytes) is not int or history_bytes < 1):
+            raise ValueError("history_bytes must be a positive integer or None")
+        self.byte_limit = history_bytes
+        self.stored_bytes = 0
+        self.lock = threading.Lock()
+        self.latest = OrderedDict()
+        self.history = deque(maxlen=history_size)
+        self.version = 0
+        self.event_count = 0
+        self.listeners = set()
+
+    def write(self, kind, topic, value):
+        payload = _encode(kind, topic, value)
+        # JSON frames use ASCII escapes, so len is the wire size for both frame types.
+        if kind == "emit" and self.byte_limit and len(payload) > self.byte_limit:
+            raise ValueError("Encoded event exceeds history_bytes")
+        with self.lock:
+            self.version += 1
+            item = (self.version, payload)
+            if kind == "publish":
+                self.latest[topic] = item
+                self.latest.move_to_end(topic)
+            else:
+                if self.byte_limit:
+                    while (len(self.history) == self.history.maxlen or
+                           self.stored_bytes + len(payload) > self.byte_limit):
+                        self.stored_bytes -= len(self.history.popleft()[1])
+                    self.stored_bytes += len(payload)
+                self.history.append(item)
+                self.event_count += 1
+            for listener in self.listeners:
+                listener.notify()
+
+    def forget(self, topic):
+        """Exclude a retired dashboard entry from future snapshots."""
+        with self.lock:
+            self.latest.pop(topic, None)
+
+    def subscribe(self):
+        with self.lock:
+            listener = Subscription(self)
+            self.listeners.add(listener)
+            return listener
+
+
+class Subscription:
+    """One cursor per client. Access shared state only under the broker lock."""
+    def __init__(self, messages):
+        self.messages = messages
+        self.loop = asyncio.get_running_loop()
+        self.ready = asyncio.Event()
+        self.pending = False
+        # Capture the state before the handshake. Earlier events are never replayed.
+        self.initial = list(messages.latest.values())
+        self.version = messages.version
+        self.event_count = messages.event_count
+
+    def close(self):
+        with self.messages.lock:
+            self.messages.listeners.discard(self)
+
+    def notify(self):
+        # Coalesce wakeups, including those sent by acquisition threads.
+        if not self.pending:
+            self.pending = True
+            self.loop.call_soon_threadsafe(self.ready.set)
+
+    async def read(self):
+        await self.ready.wait()
+        self.ready.clear()
+        m = self.messages
+        with m.lock:
+            self.pending = False
+            count = m.event_count - self.event_count
+            lost = max(0, count - len(m.history))
+            # Both tails are newest first. Never scan the already-read history.
+            items = []
+            for item in reversed(m.latest.values()):
+                if item[0] <= self.version:
+                    break
+                items.append(item)
+            if count:
+                items.extend(islice(reversed(m.history), count - lost))
+            self.version = m.version
+            self.event_count = m.event_count
+        items.sort()
+        return lost, items

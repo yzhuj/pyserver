@@ -3,21 +3,26 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import test from 'node:test';
 
-const source = await readFile(new URL('../PyServer.js', import.meta.url), 'utf8');
+const source = await readFile(new URL('../pyserver.js', import.meta.url), 'utf8');
 
 test('topic dispatch, caching, reconnection and error handling', async () => {
   const sockets = [];
-  globalThis.location = new URL('http://127.0.0.1:8000/');
+  // Give the in-memory module the same URL it would have behind the gateway.
+  const moduleURL = 'http://127.0.0.1:8000/demo/pyserver.js';
+  const script = source.replace('import.meta.url', JSON.stringify(moduleURL));
   globalThis.WebSocket = class {
     constructor(url) {
-      assert.equal(url.href, 'ws://127.0.0.1:8000/ws');
+      assert.equal(url.href, 'ws://127.0.0.1:8000/demo/ws');
       sockets.push(this);
     }
     close() { this.onclose?.(); }
     sendToBrowser(message) { this.onmessage({data: JSON.stringify(message)}); }
   };
-  globalThis.fetch = async () => ({ok: true, json: async () => 4});
-  const client = await import('data:text/javascript,' + encodeURIComponent(source));
+  globalThis.fetch = async url => {
+    assert.equal(url.href, 'http://127.0.0.1:8000/demo/api/square');
+    return {ok: true, json: async () => 4};
+  };
+  const client = await import('data:text/javascript,' + encodeURIComponent(script));
   const status = [], first = [], second = [], events = [], missed = [];
   client.onConnect(() => status.push(true));
   client.onDisconnect(() => status.push(false));
