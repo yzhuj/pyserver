@@ -365,11 +365,14 @@ app.run()
     def test_ini_view_uses_active_path(self):
         ini = self.manager.view_ini()
         self.assertEqual(ini["path"], str(self.config))
-        self.assertEqual(ini["text"], self.config.read_text())
+        self.assertEqual(ini["text"].encode("utf-8"), self.config.read_bytes())
         self.assertFalse(ini["changed"])
-        self.config.write_text("# manual edit\n")
-        self.assertTrue(self.manager.view_ini()["changed"])
-        self.assertEqual(self.config.read_text(), "# manual edit\n")
+        edit = b"# manual edit\r\n"
+        self.config.write_bytes(edit)
+        ini = self.manager.view_ini()
+        self.assertTrue(ini["changed"])
+        self.assertEqual(ini["text"].encode("utf-8"), edit)
+        self.assertEqual(self.config.read_bytes(), edit)
         self.config.unlink()
         with self.assertRaisesRegex(ValueError, "Cannot read"):
             self.manager.view_ini()
@@ -379,7 +382,8 @@ app.run()
         app = self.apps["one"]
         app.script.write_text('''import sys, subprocess
 from pyserver import App
-subprocess.Popen([sys.executable, "-c", "import time; time.sleep(4.5)"])
+# Inherit stdout without keeping the temporary app directory locked on Windows.
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(4.5)"], cwd=sys.base_prefix)
 print("Initializing...", end="", flush=True)
 App(".").run()
 ''')
