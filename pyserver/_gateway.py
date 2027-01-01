@@ -7,7 +7,7 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, T
 from yarl import URL
 
 from ._auth import BrowserAuth
-from .server import _headers, _stream_updates
+from .server import _headers, _stream_updates, _update_socket
 
 ROOT = Path(__file__).with_name("dashboard")
 AUTH = web.AppKey("browser_auth", BrowserAuth)
@@ -260,8 +260,13 @@ class Gateway:
             return response
 
     async def _forward_socket(self, request, target, headers):
-        async with self.ws_client.ws_connect(target, headers=headers, max_msg_size=0) as source:
-            ws = web.WebSocketResponse(heartbeat=30, compress=False)
+        ws = _update_socket()
+        protocol = ws.can_prepare(request).protocol
+        protocols = (protocol,) if protocol else ()
+        async with self.ws_client.ws_connect(target, headers=headers, protocols=protocols,
+                                             max_msg_size=0) as source:
+            if source.protocol != protocol:
+                raise web.HTTPBadGateway(text="Incompatible WebSocket protocol.")
             await ws.prepare(request)
             self.sockets.add(ws)
             if AUTH in request.app:
@@ -269,7 +274,7 @@ class Gateway:
                     request.app[AUTH], request[REMOTE_TOKEN], request.match_info["name"], ws)
 
             try:
-                await _stream_updates(ws, self._relay_messages, source)
+                await _stream_updates(ws, self._relay_messages, source, forward=True)
             finally:
                 self.sockets.discard(ws)
             return ws

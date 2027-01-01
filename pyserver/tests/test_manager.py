@@ -9,12 +9,13 @@ from unittest.mock import Mock, patch
 import tempfile
 import unittest
 
-from aiohttp import ClientSession
+from aiohttp import ClientSession, WSMsgType, web
+from aiohttp.test_utils import TestClient, TestServer
 
 from pyserver.manager import Manager, choose_folder
 from pyserver._picker import select_directory
 from pyserver._config import Settings
-from pyserver.server import _AppServer
+from pyserver.server import _AppServer, TOPIC_PROTOCOL
 
 
 class FolderPickerTests(unittest.TestCase):
@@ -125,6 +126,90 @@ app.run()
             await control("one", "stop")
             self.assertIsNone(self.apps["one"].process)
             self.assertEqual(await version(other), "first")
+
+    async def test_gateway_capture_and_subscriptions(self):
+        app = self.apps["one"]
+        app.script.write_text('''from pyserver import App
+app = App(".")
+app.publish("ignore", "private preview")
+app.publish("camera", b"snapshot")
+app.publish("sync", True)
+@app.api
+def capture():
+    return bytes(range(256)) * 5000
+@app.api
+def interested():
+    app.emit("ignore", 1)
+    app.emit("camera", 2)
+    return app.has_subscribers("camera")
+app.run()
+''')
+        site = web.Application()
+        self.manager._configure(site)
+        async with TestClient(TestServer(site)) as client:
+            await app.start()
+            await self.ready("one")
+            response = await client.post("/one/api/capture", json={})
+            self.assertEqual(response.content_type, "application/octet-stream")
+            self.assertEqual(await response.read(), bytes(range(256)) * 5000)
+            self.assertEqual(app.clients, 0)
+            async with client.ws_connect("/one/ws", protocols=[TOPIC_PROTOCOL]) as ws:
+                self.assertEqual(ws.protocol, TOPIC_PROTOCOL)
+                await ws.send_json({"subscribe": "camera"})
+                self.assertTrue((await ws.receive_bytes(timeout=3)).endswith(b"snapshot"))
+                self.assertTrue(await (await client.post("/one/api/interested", json={})).json())
+                self.assertEqual((await ws.receive_json(timeout=3))["value"], 2)
+                await ws.send_json({"unsubscribe": "camera"})
+                await ws.send_json({"subscribe": "sync"})
+                self.assertEqual((await ws.receive_json(timeout=3))["topic"], "sync")
+                self.assertFalse(await (await client.post("/one/api/interested", json={})).json())
+                await ws.send_json({"command": "capture"})
+                self.assertEqual((await ws.receive(timeout=3)).type, WSMsgType.CLOSE)
+
+    async def test_background_failure_visible_before_cleanup(self):
+        app = self.apps["one"]
+        app.script.write_text('''import asyncio, logging
+from pyserver import App
+logging.basicConfig(filename="monitor.log")
+app = App(".")
+@app.lifecycle
+async def connect():
+    yield
+    await asyncio.Event().wait()
+@app.background
+async def monitor():
+    raise RuntimeError("monitor stopped")
+app.run()
+''')
+        with patch("pyserver.manager.STOP_TIMEOUT", .3):
+            await app.start()
+            await asyncio.wait_for(app.ready.wait(), 5)
+            await asyncio.wait_for(asyncio.shield(app.monitor), 5)
+        self.assertEqual(app.state, "failed")
+        self.assertIn("Managed task failed", app.error)
+        self.assertIn("monitor stopped", app.script.with_name("monitor.log").read_text())
+        self.assertIsNone(app.process)
+        self.assertEqual(app.port, 0)
+
+    async def test_stop_deadline_and_restart(self):
+        app = self.apps["one"]
+        app.script.write_text('''import asyncio
+from pyserver import App
+app = App(".")
+@app.lifecycle
+async def connect():
+    yield
+    await asyncio.Event().wait()
+app.run()
+''')
+        await app.start()
+        await self.ready("one")
+        with patch("pyserver.manager.STOP_TIMEOUT", .2):
+            await asyncio.wait_for(app.stop(), 3)
+        self.assertIsNone(app.process)
+        app.script.write_text(self.source)
+        await app.start()
+        await self.ready("one")
 
     async def test_stop_all_keeps_manager_available(self):
         await self.manager.control("one", "start")

@@ -8,7 +8,7 @@ Build a browser interface for a Python app. Expose Python functions as HTTP comm
 | --- | --- | --- | --- |
 | Run a command | [`@app.api`](#commands) | [`call()`](#calling-python) | One HTTP response to the caller |
 | Display current state | [`app.publish()`](#state-and-events) | [`on()`](#subscriptions) | Latest value per topic, including on reconnect |
-| Stream events | [`app.emit()`](#state-and-events) | [`on()`, `onGap()`](#subscriptions) | Ordered events for connected clients, within the history limits |
+| Stream events | [`app.emit()`](#state-and-events) | [`on()`, `onGap()`](#subscriptions) | Ordered events for subscribed clients, within the history limits |
 
 ## Quick start
 
@@ -95,7 +95,7 @@ Use relative URLs for assets, imports, workers and links. The manager serves thi
 
 ## Architecture
 
-![A browser calls increment over HTTP and receives its own result. Python sends state and events to all connected tabs over WebSockets.](docs/architecture.png)
+![A browser calls increment over HTTP and receives its own result. Python sends state and events to subscribed tabs over WebSockets.](docs/architecture.png)
 
 In the counter example, `return count` completes one HTTP request. `publish("count", count)` and `emit("log", ...)` travel over each tab’s WebSocket. The two transports operate independently, so an update can arrive before or after the HTTP response.
 
@@ -135,7 +135,7 @@ HTTP POST /api/{name}
                        │                   │
                        └─────────┬─────────┘
                                  ▼
-             Encode JSON and release any held queue
+             Encode JSON or copy bytes, then release the queue
                                  │
                                  ▼
                        HTTP response to caller
@@ -167,13 +167,13 @@ While a request waits for a lock, a worker or network I/O, the event loop can ha
 ### WebSocket delivery
 
 ```text
-Python handler or background thread           Each connected tab
+Python handler or background thread           Each subscribed tab
   publish(topic, value) → latest[topic] ─┐
                                          ├─► WebSocket ─► topics[topic]
   emit(topic, value)    → ring buffer ───┘                  └─ callbacks
 ```
 
-A thread lock protects the latest values and one shared event buffer. Writes wake the WebSocket sender for each connection through `loop.call_soon_threadsafe()`. Each sender reads from its own cursor, merges changed state and unread events in write order, and sends them after releasing the lock.
+A thread lock protects the latest values and one shared event buffer. Writes wake the WebSocket sender for each interested connection through `loop.call_soon_threadsafe()`. Each sender reads from its own cursor, merges changed state and unread events in write order, and sends them after releasing the lock.
 
 ![With five slots and events A through G, a tab that read E gets F and G. A tab that read A gets a gap notice for B followed by C through G.](docs/history.png)
 
@@ -209,7 +209,7 @@ Register a function under its Python name. The `actions` dictionary stores the h
 | `@app.api(queue="files")` | Run one call at a time on `files`. Use a nonempty queue name. |
 | `@app.api(concurrent=True)` | Allow overlapping calls, including simultaneous invocations of the same function. |
 
-Choose either `queue` or `concurrent=True`. Queues cover HTTP calls only. Protect shared data separately when background threads or other queues also modify it. For example, put every command that controls the same `device` on one queue.
+Choose either `queue` or `concurrent=True`. Periodic jobs and HTTP commands share these queues. Protect shared data separately when background threads or other queues also modify it. For example, put every command that controls the same `device` on one queue.
 
 ```python
 @app.api(queue="device")
@@ -222,20 +222,78 @@ def set_gain(gain):
 
 The browser sends `call("set_gain", {gain: 2})`. The server binds object keys as keyword arguments and encodes the return value as JSON. See [HTTP errors](#http-errors) for validation and exception handling.
 
+### Binary command results
+
+Return `bytes`, `bytearray` or `memoryview` for a single binary response. The server snapshots the buffer before releasing the queue. The gateway streams the raw bytes with media type `application/octet-stream` to the caller. A command can return more than 1 MiB. The 1 MiB limit applies to the request body.
+
+```python
+@app.api
+def capture():
+    return bytes([0, 127, 128, 255])
+```
+
+```js
+const samples = new Uint8Array(await call('capture'));  // 0, 127, 128, 255
+```
+
+The HTTP body contains only the data. Agree on shape, dtype and byte order when transferring numeric arrays. WebSocket binary frames keep their separate topic header. Other supported command results use JSON, including Python `None` as JavaScript `null`.
+
 ### State and events
 
 | Method | Behavior |
 | --- | --- |
-| `app.publish(topic, value)` | Replace the stored value for a topic. Slow clients can skip intermediate values. New connections receive the current state. |
-| `app.emit(topic, value)` | Append an event to the shared history. Only clients connected at the time of the event can receive it. |
+| `app.publish(topic, value)` | Replace the stored value for a topic. Slow clients can skip intermediate values. New subscribers receive the current state. |
+| `app.emit(topic, value)` | Append an event to the shared history. Only clients subscribed to this topic at the time of the event can receive it. |
 
 Both methods are thread-safe and return `None`. Use a nonempty string for `topic`. Values may be JSON data or binary buffers (`bytes`, `bytearray`, `memoryview`). Published state consumes no event slots. [WebSocket delivery](#websocket-delivery) describes ordering and overflow.
 
 ### Server lifecycle
 
-`app.run()` starts the app in the process launched by the manager and blocks until shutdown. The manager assigns a private loopback port. Use the dashboard shortcut for browser access. Closing the control connection stops the app. Put cleanup for app-owned resources in a `finally` block around `app.run()`.
+`app.run()` starts the app in the process launched by the manager and blocks until shutdown. The manager assigns a private loopback port. Use the dashboard shortcut for browser access. Closing the control connection stops the app. Register hooks and jobs before calling `app.run()`. Each process owns its resources even with zero tabs open.
 
 Launch the manager with `python -m pyserver`. Running an app’s `main.py` directly exits with instructions before binding a server socket. Set the dashboard port in [configuration](#configuration).
+
+### Lifecycle hooks and jobs
+
+For a sensor with asynchronous I/O, use one connection for acquisition and browser commands. In this example `sensor` is the device driver and `events` is an `asyncio.Queue` of log entries.
+
+```python
+@app.lifecycle
+async def instrument():
+    await sensor.connect()
+    try:
+        yield
+    finally:
+        await sensor.disconnect()
+
+@app.periodic(seconds=1, queue="sensor")
+async def measure():
+    app.publish("temperature", await sensor.read())
+
+@app.api(queue="sensor")
+async def identify():
+    return await sensor.identify()
+
+@app.background
+async def forward_events():
+    while True:
+        app.emit("log", await events.get())
+
+app.run()
+```
+
+- **Setup.** Each `@app.lifecycle` hook is a zero-argument async generator with exactly one `yield`. The server enters hooks in registration order on the HTTP and WebSocket event loop before reporting readiness. If setup raises, the app never reports ready and previously entered hooks unwind in reverse order.
+- **Background work.** Each `@app.background` coroutine starts once after setup. Returning ends that job. A loop should await I/O or a queue so other work can progress. Use `finally` for cancellation cleanup.
+- **Sampling.** `@app.periodic(seconds=..., queue=...)` accepts a positive finite interval in seconds. The first invocation runs immediately after setup. Later ticks follow a monotonic clock. An invocation waits for its queue, runs once and releases the lock before sleeping. The scheduler skips missed ticks. A synchronous function runs in the worker pool and an async function runs on the server loop. Omitting `queue` selects the default API queue.
+- **Failures.** An uncaught job exception or unexpected cancellation logs the task name and traceback, signals failure to the dashboard and stops the app. PyServer never automatically restarts the job. Handle recoverable errors inside the job. Open the app again after fixing a failure to launch a new process.
+- **Shutdown.** The server stops scheduling ticks and accepting commands, drains or cancels active requests, cancels and awaits managed tasks, then exits hooks in reverse order. A cancelled blocking call keeps its queue until the worker returns. Set timeouts on device operations. The manager allows ten seconds in total for a running child to stop, including HTTP shutdown and resource cleanup. It then kills the process, which can interrupt cleanup. A script stopped before it establishes its manager connection can be terminated during startup.
+
+Use the thread-safe `app.has_subscribers("camera/1")` to skip expensive optional preview work. Its result is a point-in-time observation. Keep continuous acquisition independent of viewer count.
+
+```python
+if app.has_subscribers("camera/1"):
+    app.publish("camera/1", encode_preview(frame))
+```
 
 ## JavaScript API
 
@@ -248,7 +306,7 @@ import {call, on, onGap, onConnect, onDisconnect, connect, disconnect}
 
 `call(name, args = {}) → Promise`
 
-Send a JSON object to `POST ./api/{name}`. The promise resolves with the decoded result or rejects with an `Error` on a failed request, network failure or invalid response. Calls work without a WebSocket.
+Send a JSON object to `POST ./api/{name}`. The promise resolves with the decoded result or rejects with an `Error` on a failed request, network failure or invalid response. The result is an `ArrayBuffer` for a successful binary response and a decoded JSON value otherwise. Calls work without a WebSocket. Only an explicit session-expired rejection before dispatch permits a retry after renewal. A network failure or incomplete response leaves delivery uncertain, so the client never replays that call.
 
 ### HTTP errors
 
@@ -264,7 +322,7 @@ Send a JSON object to `POST ./api/{name}`. The promise resolves with the decoded
 
 `on(topic, handler) → unsubscribe`
 
-The first `on()` opens a shared WebSocket at `./ws`. The browser’s `topics` map associates each topic with a set of callbacks. The server sends all topics to each connected client, so filtering happens in the browser.
+The first `on()` opens a shared WebSocket at `./ws`. The browser’s `topics` map associates each topic with a set of callbacks. The first listener subscribes to a topic on the server. Each connection receives only its requested topics, including binary frames. On open or reconnect the client sends the current set once. The server captures the latest publication at subscription time and then sends live changes. Earlier events are never replayed.
 
 ```js
 const unsubscribe = on('count', (value, kind) => {
@@ -273,7 +331,9 @@ const unsubscribe = on('count', (value, kind) => {
 unsubscribe();
 ```
 
-`kind` is `"publish"` or `"emit"`. Binary values arrive as `ArrayBuffer`. The tab’s `latest` map caches publications and immediately supplies the current value to a new listener. Events have no client-side replay. Removing a listener leaves the socket open.
+`kind` is `"publish"` or `"emit"`. Binary values arrive as `ArrayBuffer`. The tab’s `latest` map caches publications and immediately supplies the current value to a new listener. Events have no client-side replay. Removing the last listener for a topic drops its cached value and unsubscribes, leaving the socket open. `onGap` counts only unread events evicted while the connection was subscribed to their topics. State coalescing never counts as a gap.
+
+The bundled client negotiates WebSocket subprotocol `pyserver.topics.v1` on both hops. It sends text controls such as `{"subscribe":"camera/1"}` or `{"unsubscribe":"camera/1"}`, one per message. Each socket supports up to 4,096 active topics and controls up to 16 KiB. Commands stay on HTTP. A legacy client that connects without a subprotocol receives every topic and counts as a subscriber to all topics. Subscriptions control traffic. Access permissions still apply to the whole app.
 
 | Function | Behavior |
 | --- | --- |
@@ -448,7 +508,7 @@ The gateway maintains separate connection pools for HTTP requests and WebSockets
 
 The manager indexes validated browser keys by owner. It checks access again after waiting for an app to start. Removing an app updates all affected users in one INI write. Existing comments and unrelated settings in their sections are preserved.
 
-The manager authenticates forwarded requests with a per-launch credential. Each launch uses a separate loopback control connection with a one-time token. The child reports its listening port and client count there. Closing the connection requests shutdown. The manager observes process exit independently of terminal output. If a running app takes longer than three seconds to exit, the manager kills that process. Apps should clean up their own helper processes.
+The manager authenticates forwarded requests with a per-launch credential. Each launch uses a separate loopback control connection with a one-time token. The child reports its listening port and client count there. Closing the connection requests shutdown. The manager observes process exit independently of terminal output. If a running app takes longer than ten seconds to exit, the manager kills that process. Apps should clean up their own helper processes.
 
 ### Source files
 
@@ -460,7 +520,7 @@ The manager authenticates forwarded requests with a per-launch credential. Each 
 | [manager.py](pyserver/manager.py) | Dashboard API, shortcuts and child process management |
 | [_config.py](pyserver/_config.py) | Validate folders, load settings and atomically update the INI |
 | [_picker.py](pyserver/_picker.py) | Folder picker for Windows and Linux |
-| [server.py](pyserver/server.py) | HTTP actions, FIFO queues, WebSockets, published state and event history |
+| [server.py](pyserver/server.py) | Lifecycle hooks, scheduled work, HTTP actions, queues and WebSocket delivery |
 | [pyserver.js](pyserver/pyserver.js) | Browser requests, callbacks and reconnects |
 | [dashboard.js](pyserver/dashboard/dashboard.js) | Local app controls and status |
 | [users.js](pyserver/dashboard/users.js) | Local user management, browser approval and app assignments |

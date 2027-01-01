@@ -18,7 +18,8 @@ from ._gateway import Gateway
 from .server import App, _AppServer, _authority, _run_blocking
 
 START_NOTICE = 10
-STOP_TIMEOUT = 3
+# Includes aiohttp's three-second request drain, worker completion and hook cleanup.
+STOP_TIMEOUT = 10
 
 
 def choose_folder(venv=False):
@@ -138,6 +139,13 @@ class Child:
             while line := await reader.readline():
                 if self.writer is not writer or self.state == "stopping":
                     return
+                if line == b"failed\n":
+                    self.state = "failed"
+                    self.error = "Managed task failed. Check the pyserver terminal for details."
+                    self.ready.set()
+                    self.notify(self)
+                    await self._wait_for_exit(self.process)
+                    return
                 port, clients = map(int, line.split())
                 if not 1 <= port <= 65535 or clients < 0:
                     raise ValueError("Invalid status")
@@ -169,9 +177,9 @@ class Child:
             if self.writer:
                 self.writer.close()
                 self.writer = None
-        if code and self.state != "stopping":
+        if self.state == "failed" or (code and self.state != "stopping"):
             self.state = "failed"
-            self.error = f"Exit {code}. Check the pyserver terminal for details."
+            self.error = self.error or f"Exit {code}. Check the pyserver terminal for details."
         else:
             self.state = "stopped"
         self.process = None
@@ -195,12 +203,16 @@ class Child:
             # The script may be blocked before starting its web server.
             with suppress(ProcessLookupError):
                 proc.terminate()
+        await self._wait_for_exit(proc)
+
+    async def _wait_for_exit(self, proc):
+        monitor = self.monitor
         try:
-            await asyncio.wait_for(asyncio.shield(self.monitor), STOP_TIMEOUT)
+            await asyncio.wait_for(asyncio.shield(monitor), STOP_TIMEOUT)
         except asyncio.TimeoutError:
             with suppress(ProcessLookupError):
                 proc.kill()
-            await self.monitor
+            await monitor
 
 
 class Manager(App):

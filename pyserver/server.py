@@ -3,16 +3,17 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import os
 import secrets
 import socket
 import threading
 from collections import OrderedDict, defaultdict, deque
-from contextlib import nullcontext, suppress
-from itertools import islice
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
+from dataclasses import dataclass
 from pathlib import Path
 
-from aiohttp import web
+from aiohttp import WSMsgType, web
 
 
 def _authority(ip, port):
@@ -26,11 +27,43 @@ async def _run_blocking(function, /, *args, **kwargs):
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
-        await worker
+        # A second cancellation (e.g. HTTP shutdown) must not release the lock.
+        while not worker.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.shield(worker)
+        worker.result()
         raise
 
 
-async def _stream_updates(ws, send, source):
+def _queue_name(queue):
+    if queue is None:
+        return "default"
+    if not isinstance(queue, str) or not queue.strip():
+        raise ValueError("queue must be a nonempty name")
+    return queue
+
+
+TOPIC_PROTOCOL = "pyserver.topics.v1"
+
+
+def _update_socket():
+    return web.WebSocketResponse(heartbeat=30, compress=False, protocols=(TOPIC_PROTOCOL,),
+                                 max_msg_size=16 * 1024)
+
+
+def _control_message(msg):
+    if msg.type == WSMsgType.TEXT:
+        # Preserve duplicate keys for validation and distinguish objects from arrays.
+        pairs = json.loads(msg.data, object_pairs_hook=tuple)
+        if isinstance(pairs, tuple) and len(pairs) == 1:
+            action, topic = pairs[0]
+            if action in ("subscribe", "unsubscribe"):
+                _check_topic(topic)
+                return action, topic
+    raise ValueError("Expected a subscription control")
+
+
+async def _stream_updates(ws, send, source, *, forward=False):
     """Close both halves when the publisher or the browser disconnects."""
     async def publish():
         try:
@@ -40,8 +73,20 @@ async def _stream_updates(ws, send, source):
 
     sender = asyncio.create_task(publish())
     try:
-        async for _ in ws:
-            await ws.close(code=1003, message=b"Use HTTP POST for commands")
+        async for msg in ws:
+            if ws.ws_protocol != TOPIC_PROTOCOL:
+                await ws.close(code=1003, message=b"Use HTTP POST for commands")
+                break
+            try:
+                action, topic = _control_message(msg)
+                if forward:
+                    # Preserve the validated text and its byte size at the second hop.
+                    await source.send_str(msg.data)
+                else:
+                    source.control(action, topic)
+            except (ValueError, RecursionError):
+                await ws.close(code=1008, message=b"Invalid subscription")
+                break
     finally:
         sender.cancel()
         with suppress(asyncio.CancelledError, ConnectionError):
@@ -53,17 +98,48 @@ class App:
         self.root = Path(directory).resolve(strict=True)
         self.actions = {}
         self._messages = Messages(history_size, history_bytes)
+        self._hooks = []
+        self._jobs = []
+
+    def lifecycle(self, hook):
+        """Enter once at startup and unwind after all managed work stops."""
+        if not inspect.isasyncgenfunction(hook):
+            raise TypeError("Expected an async generator with one yield")
+        inspect.signature(hook).bind()
+        self._hooks.append(asynccontextmanager(hook))
+        return hook
+
+    def background(self, function):
+        """Schedule one coroutine for this process, independent of open tabs."""
+        if not inspect.iscoroutinefunction(function):
+            raise TypeError("Expected an async function")
+        inspect.signature(function).bind()
+        self._jobs.append((function, None, None))
+        return function
+
+    def periodic(self, *, seconds, queue=None):
+        """Run immediately, then at fixed intervals, skipping missed ticks."""
+        if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
+                or seconds <= 0 or not math.isfinite(seconds)):
+            raise ValueError("seconds must be a positive finite interval")
+        name = _queue_name(queue)
+
+        def register(function):
+            if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
+                raise TypeError("Expected a regular or async function")
+            inspect.signature(function).bind()
+            self._jobs.append((function, seconds, name))
+            return function
+
+        return register
 
     def api(self, function=None, *, queue=None, concurrent=False):
         """Serialize HTTP calls by queue name, or opt out with concurrent=True."""
         if not isinstance(concurrent, bool):
             raise TypeError("concurrent must be a boolean")
-        if queue is not None:
-            if not isinstance(queue, str) or not queue.strip():
-                raise ValueError("queue must be a nonempty name")
-            if concurrent:
-                raise ValueError("Choose either queue or concurrent=True")
-        name = None if concurrent else (queue or "default")
+        if concurrent and queue is not None:
+            raise ValueError("Choose either queue or concurrent=True")
+        name = None if concurrent else _queue_name(queue)
 
         def register(action):
             if action.__name__ in self.actions:
@@ -76,12 +152,18 @@ class App:
         return register if function is None else register(function)
 
     def publish(self, topic, value):
-        """Replace the current value of a topic. New clients get the latest state."""
+        """Replace the current value of a topic. New subscribers get the latest state."""
         self._messages.write("publish", topic, value)
 
     def emit(self, topic, value):
-        """Send an ordered event to current clients, subject to the history limit."""
+        """Send an ordered event to current subscribers, subject to the history limit."""
         self._messages.write("emit", topic, value)
+
+    def has_subscribers(self, topic):
+        """Check current interest in a topic from any thread."""
+        _check_topic(topic)
+        with self._messages.lock:
+            return any(sub.wants(topic) for sub in self._messages.listeners)
 
     def _configure(self, site):
         """Register manager routes before the static file fallback."""
@@ -145,6 +227,8 @@ class _AppServer:
         # asyncio.Lock wakes waiters in FIFO order, without a worker per queue.
         self._control = None
         self._queues = defaultdict(asyncio.Lock)
+        self._commands = set()
+        self._failure = None
         self._started = threading.Event()
         self._done = threading.Event()
 
@@ -187,24 +271,85 @@ class _AppServer:
         site.router.add_post("/api/{name}", self._command)
         site.router.add_get("/ws", self._websocket)
         self.app._configure(site)
+        site.cleanup_ctx.append(self._lifecycle)
         site.router.add_get("/{path:.*}", self._file)
         runner = web.AppRunner(site, shutdown_timeout=3)
-        await runner.setup()
         try:
+            await runner.setup()
             await web.SockSite(runner, self.socket).start()
             if self._gateway_token is not None:
                 await self._monitor_manager()
             else:
                 await self._stop.wait()
         finally:
+            self._stop.set()
             await runner.cleanup()
+        if self._failure is not None:
+            raise self._failure
+
+    async def _lifecycle(self, site):
+        async with AsyncExitStack() as stack:
+            for hook in self.app._hooks:
+                await stack.enter_async_context(hook())
+            tasks = []
+            try:
+                for function, seconds, queue in self.app._jobs:
+                    coro = (function() if seconds is None
+                            else self._periodic(function, seconds, queue))
+                    task = asyncio.create_task(coro, name=function.__name__)
+                    tasks.append(task)
+                    task.add_done_callback(self._job_done)
+                yield
+            finally:
+                self._stop.set()
+                for task in tasks:
+                    task.cancel()
+                # aiohttp can time out while a cancelled handler awaits a worker.
+                await asyncio.gather(*tasks, *self._commands, return_exceptions=True)
+
+    def _job_done(self, task):
+        if task.cancelled():
+            if self._stop.is_set():
+                return
+            error = RuntimeError("Managed task cancelled unexpectedly")
+        else:
+            error = task.exception()
+            if error is None:
+                return
+        logging.error("Managed task %s failed", task.get_name(), exc_info=error)
+        if self._failure is None:
+            self._failure = error
+            self._stop.set()
+            if self._control:
+                self._control.write(b"failed\n")
+
+    async def _periodic(self, function, seconds, queue):
+        clock = asyncio.get_running_loop().time
+        deadline = clock()
+        is_async = inspect.iscoroutinefunction(function)
+        while not self._stop.is_set():
+            async with self._queues[queue]:
+                if self._stop.is_set():
+                    return
+                if is_async:
+                    await function()
+                else:
+                    await _run_blocking(function)
+            now = clock()
+            deadline += seconds
+            if deadline <= now:
+                deadline = now + (seconds - (now - deadline) % seconds)
+            await asyncio.sleep(deadline - now)
 
     async def _monitor_manager(self):
         """The manager closes its end on stop or exit. Never parse application logs."""
         reader, writer = await asyncio.open_connection("127.0.0.1", self._control_port)
         self._control = writer
         writer.write((self._control_token + "\n").encode())
-        self._report()
+        if self._failure is not None:
+            writer.write(b"failed\n")
+        else:
+            self._report()
         tasks = [asyncio.create_task(reader.read(1)), asyncio.create_task(self._stop.wait())]
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -216,7 +361,7 @@ class _AppServer:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     def _report(self):
-        if self._control:
+        if self._control and not self._stop.is_set():
             self._control.write(f"{self.server_port} {len(self.clients)}\n".encode())
 
     async def _close_clients(self, site):
@@ -256,12 +401,18 @@ class _AppServer:
         except (TypeError, ValueError, RecursionError):
             return web.json_response({"error": "Invalid JSON arguments"}, status=400)
         gate = self._queues[queue] if queue is not None else nullcontext()
+        task = asyncio.current_task()
+        self._commands.add(task)
         try:
             async with gate:
+                if self._stop.is_set():
+                    return web.json_response({"error": "Application stopping"}, status=503)
                 if is_async:
                     result = await action(**args)
                 else:
                     result = await _run_blocking(action, **args)
+                if isinstance(result, (bytes, bytearray, memoryview)):
+                    return web.Response(body=bytes(result), content_type="application/octet-stream")
                 body = json.dumps(result, allow_nan=False)
             return web.Response(text=body, content_type="application/json")
         except ValueError as exc:
@@ -269,10 +420,12 @@ class _AppServer:
         except Exception:
             logging.exception("Application action failed")
             return web.json_response({"error": "Application error"}, status=500)
+        finally:
+            self._commands.discard(task)
 
     async def _websocket(self, request):
-        ws = web.WebSocketResponse(heartbeat=30, compress=False)
-        sub = self.app._messages.subscribe()
+        ws = _update_socket()
+        sub = self.app._messages.subscribe(filtered=ws.can_prepare(request).protocol == TOPIC_PROTOCOL)
         try:
             await ws.prepare(request)
             self.clients.add(ws)
@@ -293,15 +446,19 @@ class _AppServer:
                     await ws.send_bytes(data)
                 else:
                     await ws.send_str(data)
-            items.clear()
+            del items
             lost, items = await sub.read()
             if lost:
                 await ws.send_json({"kind": "gap", "missed": lost})
 
 
-def _encode(kind, topic, value):
+def _check_topic(topic):
     if not isinstance(topic, str) or not topic:
         raise ValueError("Expected a non-empty topic string")
+
+
+def _encode(kind, topic, value):
+    _check_topic(topic)
     metadata = {"kind": kind, "topic": topic}
     if isinstance(value, (bytes, bytearray, memoryview)):
         header = json.dumps(metadata, separators=(",", ":")).encode()
@@ -325,7 +482,6 @@ class Messages:
         self.latest = OrderedDict()
         self.history = deque(maxlen=history_size)
         self.version = 0
-        self.event_count = 0
         self.listeners = set()
 
     def write(self, kind, topic, value):
@@ -340,39 +496,75 @@ class Messages:
                 self.latest[topic] = item
                 self.latest.move_to_end(topic)
             else:
-                if self.byte_limit:
-                    while (len(self.history) == self.history.maxlen or
-                           self.stored_bytes + len(payload) > self.byte_limit):
-                        self.stored_bytes -= len(self.history.popleft()[1])
-                    self.stored_bytes += len(payload)
-                self.history.append(item)
-                self.event_count += 1
+                while (len(self.history) == self.history.maxlen or
+                       (self.byte_limit and self.stored_bytes + len(payload) > self.byte_limit)):
+                    version, old_topic, old = self.history.popleft()
+                    self.stored_bytes -= len(old)
+                    for listener in self.listeners:
+                        if listener.unread(old_topic, version):
+                            listener.lost += 1
+                self.stored_bytes += len(payload)
+                self.history.append((self.version, topic, payload))
             for listener in self.listeners:
-                listener.notify()
+                if listener.wants(topic):
+                    listener.notify()
 
     def forget(self, topic):
         """Exclude a retired dashboard entry from future snapshots."""
         with self.lock:
             self.latest.pop(topic, None)
 
-    def subscribe(self):
+    def subscribe(self, *, filtered=False):
         with self.lock:
-            listener = Subscription(self)
+            listener = Subscription(self, filtered)
             self.listeners.add(listener)
             return listener
 
 
+@dataclass
+class _Interest:
+    since: int
+    active: bool = True
+
+
 class Subscription:
     """One cursor per client. Access shared state only under the broker lock."""
-    def __init__(self, messages):
+    def __init__(self, messages, filtered):
         self.messages = messages
         self.loop = asyncio.get_running_loop()
         self.ready = asyncio.Event()
         self.pending = False
         # Capture the state before the handshake. Earlier events are never replayed.
-        self.initial = list(messages.latest.values())
+        self.initial = [] if filtered else list(messages.latest.values())
         self.version = messages.version
-        self.event_count = messages.event_count
+        self.lost = 0
+        self.topics = {} if filtered else None
+        self.snapshots = {}
+
+    def wants(self, topic):
+        return self.topics is None or topic in self.topics
+
+    def unread(self, topic, version):
+        if version <= self.version:
+            return False
+        return self.topics is None or (topic in self.topics and version > self.topics[topic].since)
+
+    def control(self, action, topic):
+        m = self.messages
+        with m.lock:
+            if action == "unsubscribe":
+                interest = self.topics.pop(topic, None)
+                if interest:
+                    interest.active = False
+                    self.snapshots.pop(topic, None)
+            elif topic not in self.topics:
+                if len(self.topics) >= 4096:
+                    raise ValueError("Too many subscriptions")
+                # This boundary includes the captured state and excludes all past events.
+                self.topics[topic] = _Interest(m.version)
+                if topic in m.latest:
+                    self.snapshots[topic] = m.latest[topic]
+                    self.notify()
 
     def close(self):
         with self.messages.lock:
@@ -390,17 +582,25 @@ class Subscription:
         m = self.messages
         with m.lock:
             self.pending = False
-            count = m.event_count - self.event_count
-            lost = max(0, count - len(m.history))
+            lost, self.lost = self.lost, 0
             # Both tails are newest first. Never scan the already-read history.
-            items = []
-            for item in reversed(m.latest.values()):
-                if item[0] <= self.version:
+            items = [(v, data, topic) for topic, (v, data) in self.snapshots.items()]
+            self.snapshots.clear()
+            for topic, (version, data) in reversed(m.latest.items()):
+                if version <= self.version:
                     break
-                items.append(item)
-            if count:
-                items.extend(islice(reversed(m.history), count - lost))
+                if self.unread(topic, version):
+                    items.append((version, data, topic))
+            for version, topic, data in reversed(m.history):
+                if version <= self.version:
+                    break
+                if self.unread(topic, version):
+                    items.append((version, data, topic))
             self.version = m.version
-            self.event_count = m.event_count
         items.sort()
-        return lost, items
+        if self.topics is None:
+            return lost, [(v, data) for v, data, _ in items]
+        # Controls and sends share a loop. Invalidate outstanding frames even if
+        # the same topic is removed and re-added while the socket is backpressured.
+        batch = [(v, data, self.topics[topic]) for v, data, topic in items]
+        return lost, ((v, data) for v, data, interest in batch if interest.active)

@@ -37,7 +37,9 @@ export async function call(name, args = {}) {
   }
   let result;
   try {
-    result = await response.json();
+    const type = response.headers?.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase();
+    result = response.ok && type === 'application/octet-stream'
+      ? await response.arrayBuffer() : await response.json();
   } catch (error) {
     throw new Error('Invalid or incomplete response for ' + name + ' (HTTP ' + response.status + ').', {cause:error});
   }
@@ -52,7 +54,7 @@ function decode(data) {
   return {...JSON.parse(header), value: data.slice(4 + size)};
 }
 
-// One socket per imported module. Registration alone never sends topic names.
+// One socket per imported module, one server subscription per active topic.
 const topics = new Map();
 const latest = new Map();
 const opened = new Set();
@@ -60,6 +62,11 @@ const closed = new Set();
 const gaps = new Set();
 let stop = null;
 let online = false;
+let activeSocket = null;
+
+function control(action, topic) {
+  activeSocket?.send(JSON.stringify({[action]: topic}));
+}
 
 function invoke(handler, ...args) {
   try {
@@ -85,14 +92,20 @@ function listen(handlers, handler) {
 
 export function on(topic, handler) {
   if (typeof topic !== 'string' || !topic) throw new TypeError('Expected a nonempty topic');
+  const first = !topics.has(topic);
   const handlers = topics.get(topic) ?? new Set();
   const fresh = !handlers.has(handler);
   const remove = listen(handlers, handler);
   topics.set(topic, handlers);
   connect();
+  if (first) control('subscribe', topic);
   if (fresh && latest.has(topic)) invoke(handler, latest.get(topic), 'publish');
   return () => {
-    if (remove() && !handlers.size) topics.delete(topic);
+    if (remove() && !handlers.size) {
+      topics.delete(topic);
+      latest.delete(topic);
+      control('unsubscribe', topic);
+    }
   };
 }
 
@@ -112,9 +125,10 @@ export function onGap(handler) {
 }
 
 function dispatch(topic, value, kind) {
-  if (kind === 'publish') latest.set(topic, value);
   const handlers = topics.get(topic);
-  if (handlers) notify(handlers, value, kind);
+  if (!handlers) return;
+  if (kind === 'publish') latest.set(topic, value);
+  notify(handlers, value, kind);
 }
 
 function changeStatus(connected) {
@@ -145,10 +159,12 @@ function openSocket() {
   url.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
   let socket, timer, stopped = false, delay = 500;
   function open() {
-    socket = new WebSocket(url);
+    socket = new WebSocket(url, 'pyserver.topics.v1');
     socket.binaryType = 'arraybuffer';
     socket.onopen = () => {
       delay = 500;
+      activeSocket = socket;
+      for (const topic of topics.keys()) control('subscribe', topic);
       changeStatus(true);
     };
     socket.onmessage = ({data}) => {
@@ -160,18 +176,22 @@ function openSocket() {
     };
     socket.onclose = async event => {
       if (stopped) return;
-      if (base.protocol === 'https:' && (event?.code === 4001 || !online)) {
+      activeSocket = null;
+      const needsRenewal = base.protocol === 'https:' && (event?.code === 4001 || !online);
+      changeStatus(false);
+      if (stopped) return;
+      if (needsRenewal) {
         try { await renew(); } catch { /* Retry with backoff if offline. */ }
         if (stopped) return;
       }
       timer = setTimeout(open, delay);
       delay = Math.min(10000, delay * 2);
-      changeStatus(false);
     };
   }
   open();
   return () => {
     stopped = true;
+    activeSocket = null;
     clearTimeout(timer);
     socket.onopen = socket.onmessage = socket.onclose = null;
     socket.close();
