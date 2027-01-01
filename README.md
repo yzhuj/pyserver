@@ -1,47 +1,318 @@
 # pyserver
 
-Build a local browser interface for a Python application. Python owns the data and runs commands. JavaScript renders the interface. Each application runs independently on one port, with no frontend build step.
+Build a browser interface for a Python app. Expose Python functions as HTTP commands, publish live state and stream events to connected tabs. The JavaScript client ships with the server. No frontend build step is required.
 
-## Design
+[Quick start](#quick-start) · [Architecture](#architecture) · [Python API](#python-api) · [JavaScript API](#javascript-api) · [App manager](#app-manager) · [Development](#development)
 
-**Commands have a caller. Updates have an audience.** HTTP pairs each command with its return value. A shared WebSocket lets Python push updates to every connected tab without polling. The two paths operate independently, so either message can arrive first.
+| Task | Python | JavaScript | Delivery |
+| --- | --- | --- | --- |
+| Run a command | [`@app.api`](#commands) | [`call()`](#calling-python) | One HTTP response to the caller |
+| Display current state | [`app.publish()`](#state-and-events) | [`on()`](#subscriptions) | Latest value per topic, including on reconnect |
+| Stream events | [`app.emit()`](#state-and-events) | [`on()`, `onGap()`](#subscriptions) | Ordered events for connected clients, within the history limits |
+
+## Quick start
+
+Use Python 3.10 or newer. From the pyserver checkout, install the package and its dependencies into your Python environment.
+
+```sh
+python -m pip install .
+```
+
+Create a separate app folder with the three files below. Only put public files in `web/`. The server supplies `./pyserver.js` automatically.
+
+**main.py**
+
+```python
+from pathlib import Path
+from pyserver import App
+
+app = App(Path(__file__).parent / "web")
+count = 0
+app.publish("count", count)
+
+@app.api
+def increment():
+    global count
+    count += 1
+    app.publish("count", count)
+    app.emit("log", f"Count increased to {count}")
+    return count
+
+if __name__ == "__main__":
+    app.run()
+```
+
+**web/index.html**
+
+```html
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Shared counter</title>
+<button disabled>Add 1</button>
+<p>Your last result <output id="result">—</output></p>
+<p>Shared count <output id="count">—</output></p>
+<ul id="log"></ul>
+<script type="module" src="./app.js"></script>
+</html>
+```
+
+**web/app.js**
+
+```js
+import {call, on, onConnect, onDisconnect} from './pyserver.js';
+
+const button = document.querySelector('button');
+onConnect(() => button.disabled = false);
+onDisconnect(() => button.disabled = true);
+
+button.onclick = async () => {
+  const output = document.querySelector('#result');
+  try {
+    output.textContent = await call('increment');
+  } catch (error) {
+    output.textContent = error.message;
+  }
+};
+
+on('count', value => {
+  document.querySelector('#count').textContent = value;
+});
+
+on('log', text => {
+  const row = document.createElement('li');
+  row.textContent = text;
+  document.querySelector('#log').append(row);
+});
+```
+
+1. Run `python -m pyserver` in the installed environment. If the manager is running, open its dashboard.
+2. Choose **Manage apps → Add app**, select the folder containing `main.py`, and set the shortcut to `counter`.
+3. Open **/counter** in two tabs and click **Add 1** in one. Both tabs show the shared count and log entry. Only the caller shows the return value.
+4. Reload the second tab. Its count returns with an empty log. Use **Stop** on the dashboard to stop this app.
+
+Use relative URLs for assets, imports, workers and links. The manager serves this example under `/counter/` and starts its Python process when you open the shortcut.
+
+## Architecture
 
 ![A browser calls increment over HTTP and receives its own result. Python sends state and events to all connected tabs over WebSockets.](docs/architecture.png)
 
-**Serialize access to shared resources.** The server's `actions` dictionary maps a command name to a Python function, its queue and its cached call signature. Duplicate action names raise an error at registration. A FIFO queue lets one command at a time modify a resource across all tabs. Separate queues let unrelated work proceed. FIFO order starts when validated requests enter the queue, so it can differ from click order.
+In the counter example, `return count` completes one HTTP request. `publish("count", count)` and `emit("log", ...)` travel over each tab’s WebSocket. The two transports operate independently, so an update can arrive before or after the HTTP response.
 
-**Keep state separate from history.** A display needs the current count. A log needs each change. pyserver uses different storage for these two requirements.
+### Processes and connections
 
-| | Python server | JavaScript client |
-| --- | --- | --- |
-| `publish` | Replace the value in the `latest` dictionary for that topic. | Cache the value in the tab's `latest` map for new listeners. |
-| `emit` | Append to one bounded ring buffer shared by all event topics. | Deliver the event to current listeners without caching it. |
+```text
+Browser tabs                 Manager process            App processes
+                             ┌──────────────────┐
+A and B  ⇄  /latex/     ⇄    │                  │  ⇄  LaTeX editor
+                             │ HTTP + WebSocket │     ├─ asyncio event loop
+                             │ gateway          │     └─ worker thread pool
+C        ⇄  /scope/     ⇄    │                  │  ⇄  Oscilloscope
+                             └──────────────────┘     ├─ asyncio event loop
+                                                      └─ worker thread pool
+```
 
-Each client has its own read position. The server reads the unread end of the event buffer and the most recently changed topics, merging them in write order. Publishing uses no event slots. A slow client can miss events and skip intermediate state changes.
+The manager launches one Python process per running app and forwards requests to its private port. Tabs A and B share the editor’s memory, queues and worker pool. Opening another tab or making a call reuses that process. The manager checks permissions before routing remote requests. Each app accepts only requests carrying its per-launch gateway credential.
+
+### From request to worker
+
+```text
+HTTP POST /api/{name}
+          │
+          ▼
+  Look up the handler and validate the arguments
+          │
+          ├── default queue ───┐
+          ├── named queue ─────┤  One call at a time per queue
+          └── concurrent=True ─┘  Bypass the queues
+                               ▼
+                          Handler type
+                         ╱            ╲
+                      def              async def
+                       │                   │
+                       ▼                   ▼
+              Shared thread pool       Event loop
+                       │                   │
+                       └─────────┬─────────┘
+                                 ▼
+             Encode JSON and release any held queue
+                                 │
+                                 ▼
+                       HTTP response to caller
+```
+
+**The queue controls when a call can start. The handler type controls where it runs.** Each queue uses an `asyncio.Lock` shared across tabs. First in, first out (FIFO) order begins when a validated request reaches the lock. Requests can reach the lock in a different order than users clicked.
+
+Suppose two tabs submit saves to the same queue while a compilation runs on another. One possible schedule is shown below.
+
+```text
+                    Time ───────────────────────────────────────►
+files queue         [ save A       ][ save B       ]
+compiler queue      [ compile A                                ]
+
+Worker 1            [ save A       ][ save B       ]  idle
+Worker 2            [ compile A                                ]
+```
+
+While save A runs, save B waits without occupying a thread. Once admitted, save B can use **any** available worker. `asyncio.to_thread()` uses the event loop’s default pool. Python creates threads on demand and reuses them. If all workers are busy at the pool limit, another synchronous call waits for capacity.
+
+While a request waits for a lock, a worker or network I/O, the event loop can handle other requests and WebSockets. A lock release, worker completion or network notification lets the loop resume the waiting task. An `async def` handler holds its queue across `await`, even when other tasks run.
+
+| Workload | Recommended implementation |
+| --- | --- |
+| Blocking file or device I/O | Use `def`. Group operations on the same resource in one queue. |
+| Asynchronous I/O | Use `async def` with awaitable libraries. Blocking code here stalls the app’s event loop. |
+| CPU-intensive Python | On CPython with the GIL enabled, threads share the interpreter lock. For parallel execution, offload the calculation to an app-managed process pool. pyserver provides no process pool of its own. |
+
+### WebSocket delivery
+
+```text
+Python handler or background thread           Each connected tab
+  publish(topic, value) → latest[topic] ─┐
+                                         ├─► WebSocket ─► topics[topic]
+  emit(topic, value)    → ring buffer ───┘                  └─ callbacks
+```
+
+A thread lock protects the latest values and one shared event buffer. Writes wake the WebSocket sender for each connection through `loop.call_soon_threadsafe()`. Each sender reads from its own cursor, merges changed state and unread events in write order, and sends them after releasing the lock.
 
 ![With five slots and events A through G, a tab that read E gets F and G. A tab that read A gets a gap notice for B followed by C through G.](docs/history.png)
 
-A gap notice counts unread events evicted from the buffer. Reconnecting restores current state and starts a fresh event subscription. Record important history separately.
+In this five-event buffer, Tab 2 has collected A. By the time it reads again, B has been evicted. The client calls the registered gap handler with `1` before delivering C through G. The cursor tracks what the server collected for sending. There is no browser acknowledgment. Persist events separately if loss is unacceptable.
 
-## Installation
+## Python API
 
-Use Python 3.10 or newer. In the manager environment and each app environment, install this checkout from its project root with `python -m pip install .`. For development use `python -m pip install -e .`. The package includes the dashboard, JavaScript client, aiohttp dependency and cryptography dependency. It needs no frontend build step.
+```python
+from pyserver import App
+```
 
-### Upgrading
+### App
 
-Save work and stop the previous manager. Install the same checkout in the manager and each app environment before restarting. The manager and child processes must agree on how managed apps start. Use `from pyserver import App` and import the JavaScript module from `./pyserver.js`. Use relative URLs for assets, app-specific APIs, workers and links so the app works both standalone and under its shortcut.
+`App(directory, *, history_size=1000, history_bytes=None)`
+
+| Parameter | Meaning |
+| --- | --- |
+| `directory` | Existing public directory. The root URL serves `index.html`. The package reserves `pyserver.js` for its client. |
+| `history_size` | Positive integer. Maximum number of events across all topics. |
+| `history_bytes` | Optional positive integer. Maximum encoded event bytes, including metadata. |
+
+When a new event would exceed either limit, the server evicts the oldest events until it fits. A single event larger than `history_bytes` raises `ValueError`. Published values, in-flight sends and Python object overhead fall outside these limits.
+
+### Commands
+
+`app.api(function=None, *, queue=None, concurrent=False)`
+
+Register a function under its Python name. The `actions` dictionary stores the handler, queue, signature and whether it is asynchronous. Duplicate names raise `ValueError`. A direct Python call to the function bypasses HTTP scheduling.
+
+| Decorator | Scheduling |
+| --- | --- |
+| `@app.api` | Run one call at a time on the shared default queue. |
+| `@app.api(queue="files")` | Run one call at a time on `files`. Use a nonempty queue name. |
+| `@app.api(concurrent=True)` | Allow overlapping calls, including simultaneous invocations of the same function. |
+
+Choose either `queue` or `concurrent=True`. Queues cover HTTP calls only. Protect shared data separately when background threads or other queues also modify it. For example, put every command that controls the same `device` on one queue.
+
+```python
+@app.api(queue="device")
+def set_gain(gain):
+    if type(gain) not in (int, float) or not 0 <= gain <= 10:
+        raise ValueError("Gain must be between 0 and 10")
+    device.set_gain(gain)
+    return {"gain": gain}
+```
+
+The browser sends `call("set_gain", {gain: 2})`. The server binds object keys as keyword arguments and encodes the return value as JSON. See [HTTP errors](#http-errors) for validation and exception handling.
+
+### State and events
+
+| Method | Behavior |
+| --- | --- |
+| `app.publish(topic, value)` | Replace the stored value for a topic. Slow clients can skip intermediate values. New connections receive the current state. |
+| `app.emit(topic, value)` | Append an event to the shared history. Only clients connected at the time of the event can receive it. |
+
+Both methods are thread-safe and return `None`. Use a nonempty string for `topic`. Values may be JSON data or binary buffers (`bytes`, `bytearray`, `memoryview`). Published state consumes no event slots. [WebSocket delivery](#websocket-delivery) describes ordering and overflow.
+
+### Server lifecycle
+
+`app.run()` starts the app in the process launched by the manager and blocks until shutdown. The manager assigns a private loopback port. Use the dashboard shortcut for browser access. Closing the control connection stops the app. Put cleanup for app-owned resources in a `finally` block around `app.run()`.
+
+Launch the manager with `python -m pyserver`. Running an app’s `main.py` directly exits with instructions before binding a server socket. Set the dashboard port in [configuration](#configuration).
+
+## JavaScript API
+
+```js
+import {call, on, onGap, onConnect, onDisconnect, connect, disconnect}
+  from './pyserver.js';
+```
+
+### Calling Python
+
+`call(name, args = {}) → Promise`
+
+Send a JSON object to `POST ./api/{name}`. The promise resolves with the decoded result or rejects with an `Error` on a failed request, network failure or invalid response. Calls work without a WebSocket.
+
+### HTTP errors
+
+| Status | Cause |
+| --- | --- |
+| 400 | Invalid JSON, a non-object argument, a signature mismatch or a handler raising `ValueError`. The caller receives the validation message. |
+| 404 | Unknown command name. |
+| 413 | Request body exceeds 1 MiB. |
+| 415 | Content type differs from `application/json`. |
+| 500 | Unexpected handler exception. The server logs the traceback and returns `Application error`. |
+
+### Subscriptions
+
+`on(topic, handler) → unsubscribe`
+
+The first `on()` opens a shared WebSocket at `./ws`. The browser’s `topics` map associates each topic with a set of callbacks. The server sends all topics to each connected client, so filtering happens in the browser.
+
+```js
+const unsubscribe = on('count', (value, kind) => {
+  console.log(kind, value);
+});
+unsubscribe();
+```
+
+`kind` is `"publish"` or `"emit"`. Binary values arrive as `ArrayBuffer`. The tab’s `latest` map caches publications and immediately supplies the current value to a new listener. Events have no client-side replay. Removing a listener leaves the socket open.
+
+| Function | Behavior |
+| --- | --- |
+| `onGap(handler)` | Invoke `handler(missed)` before the surviving events when the server detects a gap. Without a listener, the client logs a warning. |
+| `onConnect(handler)` | Invoke on connection and immediately if already connected. |
+| `onDisconnect(handler)` | Invoke when a connected socket goes offline. |
+
+Each registration returns an unsubscribe function. Only `on()` and `connect()` initiate a connection.
+
+### Connection lifecycle
+
+| Function | Behavior |
+| --- | --- |
+| `connect()` | Open the shared socket if needed. Return `disconnect`. |
+| `disconnect()` | Close the socket and stop automatic retries. Call `connect()` to resume. |
+
+An unexpected close triggers retries with a delay starting at 0.5 seconds and doubling up to 10 seconds. Disconnecting clears cached values and keeps listeners. Reconnecting restores current state and starts a fresh event subscription. Events sent while offline produce no replay or gap count.
+
+## App manager
+
+The manager gives each app a stable URL and starts its Python process on demand. Use the local dashboard to control apps and authorize remote browsers.
+
+### Installation and upgrades
+
+Use Python 3.10 or newer. Run `python -m pip install .` from the project root in the manager environment and in each app environment. Use `python -m pip install -e .` for development. The package includes the dashboard and browser client and installs aiohttp and cryptography.
+
+Save work and stop the previous manager. Install the same checkout in the manager and each app environment before restarting. The manager and child processes must agree on how managed apps start. Use `from pyserver import App` and import the JavaScript module from `./pyserver.js`. Use relative URLs for assets, app-specific APIs, workers and links so the app works under its shortcut. Change existing apps to call `app.run()` with no arguments. Remove manual server creation and app-specific port or browser launch options.
 
 If you have an older `~/.pyserver.ini`, update it manually before starting. Rename app sections such as `[latex]` to `[app:latex]` and use `[app:proxy]` for an app named `proxy`. In `[remote]`, rename `cert` and `key` to `https_cert` and `https_key`. Unsupported sections and options stop startup and leave the file unchanged.
 
-## Manage apps from one terminal
+### Start the manager
 
 Run `python -m pyserver` or `pyserver` from any directory in the installed environment. The default browser opens the loopback dashboard. If necessary, use the address printed in the terminal. The first launch creates `~/.pyserver.ini` with direct HTTPS and proxy access disabled. The manager uses the active interpreter unless an app specifies its own.
 
-### Network configuration
+#### Network configuration
 
 The top of the local dashboard lists **Local admin**, **Direct HTTPS** and **Proxy**. Each row shows whether the listener is on, its listening address and port, and any configured browser origin. An off row shows the configured address for reference. `127.0.0.1` means this computer only. `0.0.0.0` means all local IPv4 interfaces. For remote access, open the HTTPS origin in the browser.
 
-### Add or remove an app
+#### Add or remove an app
 
 1. Open [the dashboard](http://localhost:8000/) and click **Add app** under **Manage apps**.
 2. Click **Browse** or enter a full directory path. Choose a trusted folder with a regular `main.py` directly inside it. The picker runs on the server computer. On Windows, check the taskbar if the dialog is behind another window. A stalled Windows picker closes after three minutes. If Browse is unavailable, check the pyserver terminal for details or paste the path without quotes. You can use `~` for your home folder.
@@ -51,17 +322,21 @@ The top of the local dashboard lists **Local admin**, **Direct HTTPS** and **Pro
 
 To deregister an app, save any work, **Stop** it, then click **Remove app** under **Manage apps**. Choose the app and confirm with **Remove app**. Running apps are marked **stop first**. This removes its INI section and shortcut, leaving the project files intact. You can remove a missing or failed app too. Re-adding the folder creates a fresh registration.
 
-```text
-Browser → localhost:8000/latex → manager starts or reuses the editor
-Browser ↔ localhost:8000/latex/ ↔ private editor process (HTTP and WebSocket)
-```
+#### App lifecycle
 
-- Click **/appname** beside the status dot to open the app in a new tab. pyserver starts it in its own directory if needed. Opening the same shortcut again reuses the running process. The manager reserves its loopback port, so a second manager on that port cannot start.
-- **Restart** stops just that app and runs the saved Python code again. The operating system selects an available private port on every launch. The browser URL stays the same. In-memory state resets. Refresh open tabs for new HTML, CSS or JavaScript. **Stop** releases the port. Use the shortcut next time.
-- **Stop All** under **Manage apps** stops all running and starting apps and leaves the dashboard available. **Stop**, **Stop All** and **Restart** act without confirmation. Save your work first.
-- **Ctrl+C** stops the manager and all its children. Closing the dashboard leaves everything running.
-- The dashboard shows process IDs, ports, startup times and connected WebSockets. Counts represent connections, not unique people. Changes arrive over WebSockets without polling. The terminal shows the apps’ standard output and errors. The manager forwards app requests, binary streams and WebSocket updates. Only the manager holds the per-launch credential needed to reach a managed child directly.
-- After ten seconds in **Starting**, check for a native picker, errors in the terminal and the pyserver version in the app’s environment. After 30 seconds, the browser stops waiting, but the app can still start. Finish any folder selection, then refresh. Use **Stop** to cancel. If startup fails, the local app page shows the launch error or exit code. Check the pyserver terminal for the app’s own messages.
+| Action | Effect |
+| --- | --- |
+| Open `/appname` | Start the app in its directory or reuse its running process. Additional tabs share the same app. |
+| **Restart** | Stop this app and run its saved Python code again on an available private port. Its URL stays the same. In-memory state resets. Refresh open tabs for new frontend files. |
+| **Stop** | Stop the app and release its port. Opening its shortcut starts it again. |
+| **Stop All** | Stop running and starting apps. The dashboard remains available. |
+| **Ctrl+C** in the terminal | Stop the manager and its children. Closing a dashboard tab leaves the processes running. |
+
+Save work before stopping or restarting. These controls act without confirmation. A second manager cannot use the same loopback port.
+
+The dashboard displays process IDs, private ports, startup times and WebSocket connection counts. A single user can open several connections. Updates arrive over WebSockets. The manager forwards HTTP requests, binary streams and WebSocket updates. The terminal shows each app’s standard output and errors.
+
+**Startup troubleshooting.** After ten seconds in **Starting**, check for a native picker, terminal errors or a different pyserver version in the app environment. After 30 seconds the browser stops waiting, but the app can still start. Complete any folder selection and refresh, or click **Stop** to cancel. The local app page shows launch errors and exit codes.
 
 ### Configuration
 
@@ -97,7 +372,7 @@ At startup pyserver validates the entire INI before filling in missing listener 
 
 The dashboard rejects duplicate shortcuts, duplicate entry scripts, file selections and folders without a top-level `main.py`. Canceling makes no changes. If the INI changes on disk, restart the manager before adding or removing apps. Invalid settings are reported in the terminal. A failed write leaves the dashboard unchanged.
 
-Use trusted scripts that call `app.run()` or `app.server()`. The manager supplies an available loopback port. Managed apps receive no interactive standard input. Standalone launches retain their own port settings and run independently of the manager.
+Use trusted scripts that call `app.run()`. The manager selects a free loopback port and disables interactive standard input.
 
 | Setting | Meaning |
 | --- | --- |
@@ -109,7 +384,7 @@ Use trusted scripts that call `app.run()` or `app.server()`. The manager supplie
 | `venv` | Optional environment directory. pyserver selects `bin/python` or Windows `Scripts/python.exe`. |
 | `python` | Explicit interpreter path. Omit `venv` when using this option. |
 
-By default apps inherit the manager's interpreter. Install pyserver 0.7.0 and the app's dependencies in each selected environment. Restart the manager after manual INI edits. Dashboard edits take effect immediately. No app code changes are required to switch between standalone and managed use.
+By default apps inherit the manager's interpreter. Install the same pyserver version and the app's dependencies in each selected environment. Restart the manager after manual INI edits. Dashboard edits take effect immediately.
 
 ### Remote access
 
@@ -169,15 +444,17 @@ Usernames can include spaces, punctuation and Unicode, for example `María L. Ga
 
 The manager publishes `apps` when membership changes and `app/<name>` for each app’s status. A change in client count updates one row. The removal menu keeps its selection while unrelated apps change.
 
-The gateway uses separate pools for HTTP requests and WebSockets. Each pool allows 100 active connections across all managed apps and listeners. Long-lived WebSockets leave the HTTP pool available for commands and file transfers. The gateway allows five seconds to acquire a connection and establish it. This timeout does not limit the duration of a transfer.
+The gateway maintains separate connection pools for HTTP requests and WebSockets. These limits are independent of the [worker thread pool](#from-request-to-worker) inside each app. Each pool allows 100 active connections across all managed apps and listeners. Long-lived WebSockets leave the HTTP pool available for commands and file transfers. The gateway allows five seconds to acquire a connection and establish it. This timeout does not limit the duration of a transfer.
 
 The manager indexes validated browser keys by owner. It checks access again after waiting for an app to start. Removing an app updates all affected users in one INI write. Existing comments and unrelated settings in their sections are preserved.
 
-Each launch uses a separate loopback connection with a one-time token. The child reports its listening port and client count there. Closing the connection requests shutdown. The manager observes process exit independently of terminal output. If a running app takes longer than three seconds to exit, the manager kills that process. Apps should clean up their own helper processes.
+The manager authenticates forwarded requests with a per-launch credential. Each launch uses a separate loopback control connection with a one-time token. The child reports its listening port and client count there. Closing the connection requests shutdown. The manager observes process exit independently of terminal output. If a running app takes longer than three seconds to exit, the manager kills that process. Apps should clean up their own helper processes.
+
+### Source files
 
 | Source | Responsibility |
 | --- | --- |
-| [__main__.py](pyserver/__main__.py) | Launch the manager |
+| [`__main__.py`](pyserver/__main__.py) | Launch the manager |
 | [_gateway.py](pyserver/_gateway.py) | HTTP and WebSocket forwarding, direct HTTPS and loopback proxy listeners |
 | [_auth.py](pyserver/_auth.py) | Browser keys, challenges and in-memory sessions |
 | [manager.py](pyserver/manager.py) | Dashboard API, shortcuts and child process management |
@@ -189,108 +466,15 @@ Each launch uses a separate loopback connection with a one-time token. The child
 | [users.js](pyserver/dashboard/users.js) | Local user management, browser approval and app assignments |
 | [access.js](pyserver/dashboard/access.js) and [identity.js](pyserver/dashboard/identity.js) | Remote app list, browser identity and sign-in |
 
-## First app
+## Development
 
-Create a folder containing `main.py`, `web/index.html` and `web/app.js`. Only put public files under `web/`.
+Install with `python -m pip install -e .` to work from this checkout. See [manager setup and upgrades](#installation-and-upgrades) for apps in separate environments.
 
-**main.py**
+See the [source files](#source-files) for the implementation of the manager, app server and JavaScript client.
 
-```python
-from pathlib import Path
-from pyserver import App
+Run the tests from the checkout. Python tests open temporary loopback ports. Only the JavaScript tests require Node.js.
 
-app = App(Path(__file__).parent / "web")
-count = 0
-app.publish("count", count)
-
-@app.api
-def increment():
-    global count
-    count += 1
-    app.publish("count", count)
-    app.emit("log", f"Count increased to {count}")
-    return count
-
-if __name__ == "__main__":
-    app.run()
+```sh
+python -B -m unittest discover -s pyserver/tests
+node --test pyserver/tests/client.mjs
 ```
-
-**web/index.html**
-
-```html
-<!doctype html>
-<html lang="en">
-<meta charset="utf-8">
-<title>Shared counter</title>
-<button disabled>Add 1</button>
-<p>Your last result <output id="result">—</output></p>
-<p>Shared count <output id="count">—</output></p>
-<ul id="log"></ul>
-<script type="module" src="./app.js"></script>
-</html>
-```
-
-**web/app.js**
-
-```js
-import {call, on, onConnect, onDisconnect} from './pyserver.js';
-
-const button = document.querySelector('button');
-onConnect(() => button.disabled = false);
-onDisconnect(() => button.disabled = true);
-
-button.onclick = async () => {
-  document.querySelector('#result').textContent = await call('increment');
-};
-
-on('count', value => {
-  document.querySelector('#count').textContent = value;
-});
-
-on('log', text => {
-  const row = document.createElement('li');
-  row.textContent = text;
-  document.querySelector('#log').append(row);
-});
-```
-
-Run `python3 main.py` and open the printed URL in two tabs. Click **Add 1** in one. Only that tab shows a personal result. Both show the new count and log entry. Reload the second tab to see the count restored with an empty log. Press Ctrl+C to stop.
-
-## API reference
-
-### [Python](pyserver/server.py)
-
-| Signature | Behavior |
-| --- | --- |
-| `App(directory, *, history_size=1000, history_bytes=None)` | Serve public files from `directory`. Limit shared event history by event count and optionally by encoded bytes. |
-| `@app.api` | Expose a function by name on the default FIFO queue. JSON keys become keyword arguments. |
-| `@app.api(queue="files")` | Serialize calls with other actions on the named queue. |
-| `@app.api(concurrent=True)` | Allow overlapping calls. Use for independent, thread-safe work. |
-| `app.publish(topic, value)` | Update current state. Intermediate values may be skipped. |
-| `app.emit(topic, value)` | Send an ordered event to connected clients. |
-| `app.run(port=8000, *, ip="127.0.0.1")` | Start the server and block. Port `0` selects a free port. |
-| `app.server(port=8000, *, ip="127.0.0.1")` | Return a bound server for manual startup and shutdown. |
-
-For a binary stream, `App(web, history_size=1000, history_bytes=16 * 1024 * 1024)` retains up to 1,000 events within 16 MiB. The first limit reached evicts the oldest entries. The byte count covers encoded JSON and binary events, including metadata. A single oversized event raises `ValueError` before entering history. The limits exclude published state, in-flight sends and Python object overhead. Both limits require positive integers when set.
-
-Both update methods accept JSON values or binary data (`bytes`, `bytearray`, `memoryview`). Queues govern HTTP calls only. Synchronize shared data accessed by background threads separately.
-
-**Network access.** Keep the loopback default for personal use. Standalone apps have no authentication or TLS. Use the manager for remote access.
-
-### [JavaScript](pyserver/pyserver.js)
-
-Import functions from `./pyserver.js`. The first `on()` opens the tab's shared WebSocket. The `topics` map associates each topic with a set of callbacks. Filtering happens in the browser.
-
-| Signature | Behavior |
-| --- | --- |
-| `call(name, args = {})` | Return a promise for the HTTP result. Failures reject with a server, connection or response error. Requires no WebSocket. |
-| `on(topic, callback)` | Invoke `callback(value, kind)` for matching updates. A cached publication is delivered immediately. |
-| `onConnect(fn)`, `onDisconnect(fn)` | Observe connection changes. |
-| `onGap(fn)` | Receive the number of missed events. |
-| `disconnect()`, `connect()` | Stop automatic retries or reopen the shared connection. |
-
-Each listener registration returns an unsubscribe function. The callback's `kind` is `"publish"` or `"emit"`. Binary payloads arrive as `ArrayBuffer`. Closing the socket clears the tab's cache and preserves its listeners.
-
-## Tests
-
-From the checkout, run `python -B -m unittest discover -s pyserver/tests` in the pyserver environment. These tests open temporary loopback ports. Run `node --test pyserver/tests/client.mjs` for the browser client. Node is only needed for this test.

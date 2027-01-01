@@ -14,6 +14,7 @@ from aiohttp import ClientSession
 from pyserver.manager import Manager, choose_folder
 from pyserver._picker import select_directory
 from pyserver._config import Settings
+from pyserver.server import _AppServer
 
 
 class FolderPickerTests(unittest.TestCase):
@@ -269,7 +270,7 @@ app.run()
         self.config.write_text("[server]\nhost = 0.0.0.0\nport = 9001\n")
         with self.assertRaisesRegex(ValueError, "host"):
             Settings(self.config)
-        with self.manager.server(0) as server:
+        with _AppServer(self.manager, admin_port=0) as server:
             self.assertEqual(server.server_address[0], "127.0.0.1")
 
     def test_add_missing_listener_settings_once(self):
@@ -380,8 +381,7 @@ app.run()
 from pyserver import App
 subprocess.Popen([sys.executable, "-c", "import time; time.sleep(4.5)"])
 print("Initializing...", end="", flush=True)
-with App(".").server() as server:
-    server.serve_forever()
+App(".").run()
 ''')
         await app.start()
         await self.ready("one")
@@ -398,11 +398,21 @@ with App(".").server() as server:
             await self.ready("one")
         self.assertEqual(app.notice, "")
 
-    def test_managed_server_requests_free_loopback_port(self):
-        with patch.dict(os.environ, PYSERVER_CONTROL_PORT="1234"), patch("pyserver.server._AppServer") as server:
-            self.manager.server(9000, ip="0.0.0.0")
-        address, port, app, managed = server.call_args.args
-        self.assertEqual((str(address), port, app, managed), ("127.0.0.1", 0, self.manager, True))
+    async def test_direct_launch_explains_how_to_open_app(self):
+        script = self.apps["one"].script
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-B", script.name, cwd=script.parent,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), 5)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(out, b"")
+        self.assertIn(b"python -m pyserver", err)
+        self.assertNotIn(b"Traceback", err)
 
     def test_directory_only(self):
         self.config.write_text("[app:one]\npath=one/main.py\n")

@@ -9,7 +9,6 @@ import socket
 import threading
 from collections import OrderedDict, defaultdict, deque
 from contextlib import nullcontext, suppress
-from ipaddress import ip_address
 from itertools import islice
 from pathlib import Path
 
@@ -87,29 +86,10 @@ class App:
     def _configure(self, site):
         """Register manager routes before the static file fallback."""
 
-    def server(self, port=8000, *, ip="127.0.0.1"):
-        managed = "PYSERVER_CONTROL_PORT" in os.environ
-        if managed:
-            ip, port = "127.0.0.1", 0
-        if type(port) is not int or not 0 <= port <= 65535:
-            raise ValueError("Port must be an integer from 0 to 65535")
-        address = ip_address("127.0.0.1" if ip == "localhost" else ip)
-        return _AppServer(address, port, self, managed)
-
-    def run(self, port=8000, *, ip="127.0.0.1"):
-        with self.server(port, ip=ip) as server:
-            if not server.managed:
-                address = ip_address(server.server_address[0])
-                if not address.is_loopback:
-                    print(f"Warning: listening on {address} without authentication or TLS.")
-                if address.is_unspecified:
-                    address = "::1" if address.version == 6 else "127.0.0.1"
-                host = _authority(str(address), server.server_port)
-                print(f"Open http://{host}/  (Ctrl+C to stop)", flush=True)
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                pass
+    def run(self):
+        """Serve this application until its manager stops it."""
+        with _AppServer(self) as server:
+            server.serve_forever()
 
 
 CHILD_KEY = web.AppKey("gateway_token", str)
@@ -144,11 +124,21 @@ async def _headers(request, response):
 
 class _AppServer:
     """Synchronous server lifecycle around one aiohttp event loop."""
-    def __init__(self, address, port, app, managed):
-        self.managed = managed
+    def __init__(self, app, *, admin_port=None):
         self.app = app
-        family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
-        self.socket = socket.create_server((str(address), port), family=family)
+        self._gateway_token = None
+        if admin_port is None:
+            # Only the manager binds an admin listener. A child must have both
+            # control credentials and the gateway token before opening a socket.
+            port = os.environ.pop("PYSERVER_CONTROL_PORT", "")
+            self._control_token = os.environ.pop("PYSERVER_CONTROL_TOKEN", "")
+            self._gateway_token = os.environ.pop("PYSERVER_GATEWAY_TOKEN", "")
+            if not (port.isascii() and port.isdecimal() and len(port) <= 5
+                    and 1 <= int(port) <= 65535 and self._control_token and self._gateway_token):
+                raise SystemExit("Start the manager with 'python -m pyserver', then open "
+                                 "this app from the dashboard.")
+            self._control_port = int(port)
+        self.socket = socket.create_server(("127.0.0.1", admin_port or 0))
         self.server_address = self.socket.getsockname()
         self.server_port = self.server_address[1]
         self.clients = set()
@@ -190,8 +180,8 @@ class _AppServer:
         self._stop = asyncio.Event()
         self._started.set()
         site = web.Application(middlewares=[_local_origin], client_max_size=1048577)
-        if self.managed:
-            site[CHILD_KEY] = os.environ.pop("PYSERVER_GATEWAY_TOKEN")
+        if self._gateway_token is not None:
+            site[CHILD_KEY] = self._gateway_token
         site.on_response_prepare.append(_headers)
         site.on_shutdown.append(self._close_clients)
         site.router.add_post("/api/{name}", self._command)
@@ -202,7 +192,7 @@ class _AppServer:
         await runner.setup()
         try:
             await web.SockSite(runner, self.socket).start()
-            if self.managed:
+            if self._gateway_token is not None:
                 await self._monitor_manager()
             else:
                 await self._stop.wait()
@@ -211,11 +201,9 @@ class _AppServer:
 
     async def _monitor_manager(self):
         """The manager closes its end on stop or exit. Never parse application logs."""
-        port = int(os.environ.pop("PYSERVER_CONTROL_PORT"))
-        token = os.environ.pop("PYSERVER_CONTROL_TOKEN")
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        reader, writer = await asyncio.open_connection("127.0.0.1", self._control_port)
         self._control = writer
-        writer.write((token + "\n").encode())
+        writer.write((self._control_token + "\n").encode())
         self._report()
         tasks = [asyncio.create_task(reader.read(1)), asyncio.create_task(self._stop.wait())]
         try:

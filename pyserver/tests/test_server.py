@@ -1,18 +1,21 @@
 import asyncio
 import json
+import os
 import threading
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
+from unittest.mock import patch
 
 import aiohttp
 from pyserver import App
+from pyserver.server import _AppServer
 
 
 class ServerTest(unittest.TestCase):
     def setUp(self):
         self.app = App(Path(__file__).resolve().parents[1] / 'dashboard', history_size=50)
-        self.server = self.app.server(0)
+        self.server = _AppServer(self.app, admin_port=0)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -37,10 +40,21 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.request('/', Host=host, Origin='http://' + host).status, 200)
         self.assertEqual(self.request('/', Host='localhost:0').status, 403)
         self.assertEqual(self.request('/', Host=host, Origin='http://other.test').status, 403)
-        with self.assertRaises(ValueError):
-            self.app.server(ip='bad-address')
-        with self.assertRaises(ValueError):
-            self.app.server(port=65536)
+
+    def test_run_requires_manager_before_binding(self):
+        for env in ({}, {"PYSERVER_CONTROL_PORT": "1234"},
+                    {"PYSERVER_CONTROL_PORT": "abc", "PYSERVER_CONTROL_TOKEN": "t",
+                     "PYSERVER_GATEWAY_TOKEN": "g"}):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True), \
+                    patch("pyserver.server.socket.create_server") as bind:
+                with self.assertRaisesRegex(SystemExit, "python -m pyserver"):
+                    self.app.run()
+                bind.assert_not_called()
+        self.assertFalse(hasattr(self.app, "server"))
+        with self.assertRaises(TypeError):
+            self.app.run(port=8000)
+        with self.assertRaises(TypeError):
+            self.app.run(ip="localhost")
 
     def test_commands(self):
         @self.app.api

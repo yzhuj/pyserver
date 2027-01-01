@@ -15,7 +15,7 @@ import webbrowser
 
 from ._config import Settings
 from ._gateway import Gateway
-from .server import App, _authority, _run_blocking
+from .server import App, _AppServer, _authority, _run_blocking
 
 START_NOTICE = 10
 STOP_TIMEOUT = 3
@@ -349,7 +349,7 @@ def main():
     try:
         print(f"Configuration  {settings.path}", flush=True)
         manager = Manager(settings)
-        with manager.server(settings.port) as server:
+        with _AppServer(manager, admin_port=settings.port) as server:
             def stop(*_):
                 server.request_stop()
             signal.signal(signal.SIGINT, stop)
