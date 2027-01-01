@@ -215,7 +215,8 @@ function update({row, option}, app) {
   const warning = row.querySelector('.error');
   warning.textContent = app.error || app.notice;
   warning.hidden = !warning.textContent;
-  if (!stateChanged) return;
+  // A failed app can finish cleanup and lose its PID without changing state.
+  if (!stateChanged && option.disabled === !!app.pid) return;
 
   row.hidden = false;
   row.dataset.state = app.state;
